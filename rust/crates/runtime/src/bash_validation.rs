@@ -340,13 +340,61 @@ pub fn validate_sed(command: &str, mode: PermissionMode) -> ValidationResult {
     }
 
     // In read-only mode, block sed -i (in-place editing).
-    if mode == PermissionMode::ReadOnly && command.contains(" -i") {
+    if mode == PermissionMode::ReadOnly && sed_edits_in_place(command) {
         return ValidationResult::Block {
             reason: "sed -i (in-place editing) is not allowed in read-only mode".to_string(),
         };
     }
 
     ValidationResult::Allow
+}
+
+/// Whether a sed command line edits files in place: `-i`, `-i.bak`, `--in-place`,
+/// `--in-place=.bak`, or `i` inside a cluster of short options such as `-ni` or
+/// `-Ei.bak`, which a plain `" -i"` substring check missed.
+///
+/// Every `sed` word starts a new scan, so `--` (end of options) only covers its
+/// own invocation: in `sed -n p -- f && sed -i s/a/b/ g` the second sed still
+/// counts.
+fn sed_edits_in_place(command: &str) -> bool {
+    let mut in_options = false;
+    let mut skip_next = false;
+    for word in command.split_whitespace() {
+        if word == "sed" {
+            in_options = true;
+            skip_next = false;
+            continue;
+        }
+        if !in_options || std::mem::take(&mut skip_next) {
+            continue;
+        }
+        if word == "--" {
+            in_options = false;
+            continue;
+        }
+        if word == "--in-place" || word.starts_with("--in-place=") {
+            return true;
+        }
+        let Some(flags) = word.strip_prefix('-') else {
+            continue;
+        };
+        if flags.starts_with('-') {
+            continue;
+        }
+        for (idx, flag) in flags.char_indices() {
+            match flag {
+                'i' => return true,
+                // -e script, -f file and -l N take a value: the rest of the word,
+                // or the next word when the flag is last.
+                'e' | 'f' | 'l' => {
+                    skip_next = idx + 1 == flags.len();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -654,32 +702,86 @@ fn extract_first_command(command: &str) -> String {
         .to_string()
 }
 
-/// Extract the command following "sudo" (skip sudo flags).
+/// Extract the command following "sudo" (skip sudo options and their arguments).
 fn extract_sudo_inner(command: &str) -> &str {
-    let parts: Vec<&str> = command.split_whitespace().collect();
-    let sudo_idx = parts.iter().position(|&p| p == "sudo");
-    match sudo_idx {
-        Some(idx) => {
-            // Skip flags after sudo.
-            let rest = &parts[idx + 1..];
-            for &part in rest {
-                if !part.starts_with('-') {
-                    // Found the inner command — return from here to end.
-                    let offset = command.find(part).unwrap_or(0);
-                    return &command[offset..];
-                }
+    // Words with their byte offsets, so the inner command is sliced at its own
+    // position rather than at the first earlier occurrence of the same text.
+    let mut words = Vec::new();
+    let mut start = None;
+    for (idx, ch) in command.char_indices() {
+        match (ch.is_whitespace(), start) {
+            (true, Some(begin)) => {
+                words.push((begin, &command[begin..idx]));
+                start = None;
             }
-            ""
+            (false, None) => start = Some(idx),
+            _ => {}
         }
-        None => "",
     }
+    if let Some(begin) = start {
+        words.push((begin, &command[begin..]));
+    }
+
+    let Some(sudo_idx) = words.iter().position(|&(_, word)| word == "sudo") else {
+        return "";
+    };
+    let mut rest = words[sudo_idx + 1..].iter();
+    while let Some(&(offset, word)) = rest.next() {
+        if word == "--" {
+            return rest.next().map_or("", |&(offset, _)| &command[offset..]);
+        }
+        if !word.starts_with('-') || word == "-" {
+            return &command[offset..];
+        }
+        if sudo_option_takes_separate_argument(word) {
+            // `-u root`, `--user root`: the next word is the option's value.
+            rest.next();
+        }
+    }
+    ""
+}
+
+/// Whether a sudo option word expects its value in the next word, like `-u root`
+/// or `--user root` (but not `-uroot` or `--user=root`).
+fn sudo_option_takes_separate_argument(word: &str) -> bool {
+    const SHORT_WITH_ARGUMENT: &[char] = &['C', 'D', 'g', 'h', 'p', 'R', 'r', 'T', 't', 'U', 'u'];
+    const LONG_WITH_ARGUMENT: &[&str] = &[
+        "--chdir",
+        "--chroot",
+        "--close-from",
+        "--command-timeout",
+        "--group",
+        "--host",
+        "--other-user",
+        "--prompt",
+        "--role",
+        "--type",
+        "--user",
+    ];
+    if word.starts_with("--") {
+        return LONG_WITH_ARGUMENT.contains(&word);
+    }
+    // A cluster such as `-Eu`: the first option that takes a value consumes the
+    // rest of the word, or the next word when it is last.
+    let flags = &word[1..];
+    for (idx, flag) in flags.char_indices() {
+        if SHORT_WITH_ARGUMENT.contains(&flag) {
+            return idx + flag.len_utf8() == flags.len();
+        }
+    }
+    false
 }
 
 /// Find the end of a value in `KEY=value rest` (handles basic quoting).
+///
+/// The returned offset is into `s` itself. An empty value (`KEY= cmd`) ends right
+/// away, so the word after the space is the command, as in the shell.
 fn find_end_of_value(s: &str) -> Option<usize> {
-    let s = s.trim_start();
-    if s.is_empty() {
+    if s.trim_start().is_empty() {
         return None;
+    }
+    if s.starts_with(char::is_whitespace) {
+        return Some(0);
     }
 
     let first = s.as_bytes()[0];
@@ -753,6 +855,68 @@ mod tests {
             validate_read_only("grep -r pattern .", PermissionMode::ReadOnly),
             ValidationResult::Allow
         );
+    }
+
+    #[test]
+    fn skips_sudo_option_arguments_when_finding_the_inner_command() {
+        assert_eq!(extract_sudo_inner("sudo -u root rm -rf x"), "rm -rf x");
+        assert_eq!(extract_sudo_inner("sudo --user root rm x"), "rm x");
+        assert_eq!(extract_sudo_inner("sudo -Eu root rm x"), "rm x");
+        assert_eq!(extract_sudo_inner("sudo -uroot rm x"), "rm x");
+        assert_eq!(extract_sudo_inner("sudo --user=root rm x"), "rm x");
+        assert_eq!(extract_sudo_inner("sudo -n -- rm x"), "rm x");
+        assert_eq!(extract_sudo_inner("sudo -E rm x"), "rm x");
+        assert_eq!(extract_sudo_inner("sudo -u"), "");
+        // The inner command is sliced at its own position, not at an earlier match.
+        assert_eq!(extract_sudo_inner("sudo do x"), "do x");
+        for command in [
+            "sudo -u root rm -rf x",
+            "sudo -g wheel tee /etc/x",
+            "sudo -Eu root rm x",
+        ] {
+            assert!(
+                matches!(
+                    validate_read_only(command, PermissionMode::ReadOnly),
+                    ValidationResult::Block { .. }
+                ),
+                "{command} should be blocked in read-only mode"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_combined_and_long_sed_in_place_flags_in_read_only() {
+        for command in [
+            "sed -i 's/a/b/' f",
+            "sed -ni 's/a/b/p' f",
+            "sed -Ei.bak 's/a+/b/' f",
+            "sed --in-place 's/a/b/' f",
+            "sed --in-place=.bak 's/a/b/' f",
+            "sed -e 's/a/b/' -i f",
+            // `--` ends options for the first sed only.
+            "sed -n p -- f && sed -i 's/a/b/' g",
+        ] {
+            assert!(
+                matches!(
+                    validate_sed(command, PermissionMode::ReadOnly),
+                    ValidationResult::Block { .. }
+                ),
+                "{command} edits in place and should be blocked"
+            );
+        }
+        for command in [
+            "sed -n 's/a/b/p' f",
+            "sed -e s/x/i/ f",
+            "sed -f script.sed f",
+            "sed -E 's/a/b/' f",
+            "sed -n p -- -i",
+        ] {
+            assert_eq!(
+                validate_sed(command, PermissionMode::ReadOnly),
+                ValidationResult::Allow,
+                "{command} does not edit in place"
+            );
+        }
     }
 
     #[test]
@@ -990,6 +1154,23 @@ mod tests {
     }
 
     // --- extract_first_command ---
+
+    #[test]
+    fn extracts_command_after_an_empty_env_value() {
+        // `FOO= rm -rf x` runs rm with FOO set to "", so the command is rm, not "m".
+        assert_eq!(extract_first_command("FOO= rm -rf x"), "rm");
+        assert_eq!(extract_first_command("A= B=1 rm x"), "rm");
+        assert_eq!(extract_first_command("FOO=   ls"), "ls");
+        assert_eq!(extract_first_command("FOO= "), "");
+        assert!(matches!(
+            validate_read_only("FOO= rm -rf x", PermissionMode::ReadOnly),
+            ValidationResult::Block { .. }
+        ));
+        assert_eq!(
+            classify_command("LANG= rm -rf build"),
+            classify_command("rm -rf build")
+        );
+    }
 
     #[test]
     fn extracts_command_from_env_prefix() {

@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.19] - 2026-12-11
+
+### Fixed
+
+- bash validation: an empty env assignment (FOO= rm -rf x) no longer hides the real command from read-only checks (#3431)
+- bash validation: sudo option values (sudo -u root rm ...) are skipped when finding the inner command (#3432)
+- bash validation: read-only mode blocks combined and long sed in-place flags (-ni, -Ei.bak, --in-place) (#3433)
+- read selectors: selecting lines from an empty file returns nothing instead of a phantom line (#3434)
+- grep_search: overlapping context lines are printed once (#3436)
+- grep_search: multiline patterns match across lines (#3437)
+- glob_search: base directories containing glob characters such as app/[id] are matched literally (#3438)
+- glob_search: brace groups after an unclosed brace are expanded (#3439)
+- read_file conflicts selector: an unterminated conflict start no longer swallows the next block (#3440)
+
+## [0.1.18] - 2026-12-11
+
+### Fixed
+
+- json: JsonValue::parse decodes an escaped UTF-16 surrogate pair (e.g. \ud83d\ude00) as one character instead of rejecting it (#3428)
+- read selectors: a huge start+count or a range ending at usize::MAX no longer overflows (debug panic / empty release read) and reads to end of file (#3429)
+- glob_search: nested brace groups such as *.{rs,{toml,md}} expand correctly (#3430)
+
+### Changed
+
+- Documentation: document bf16.ai (#3424), Lunomi (#3425) and Atlara (#3427) OpenAI-compatible setup
+
 ## [0.1.17] - 2026-12-08
 
 ### Fixed
