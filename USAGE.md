@@ -389,6 +389,27 @@ These are the models registered in the built-in alias table with known token lim
 
 Any model name that does not match an alias is passed through verbatim after provider routing is resolved. This is how you use OpenRouter model slugs (`openai/gpt-4.1-mini` with a custom `OPENAI_BASE_URL`), Ollama tags (`llama3.2` or `qwen2.5-coder:7b`), slash-containing local IDs (`local/Qwen/Qwen3.6-27B-FP8`), or full Anthropic model IDs (`claude-sonnet-4-20250514`).
 
+### Output token limit
+
+Set `plugins.maxOutputTokens` in a settings file, such as
+`.claw/settings.local.json`, to override the output token allowance sent by the
+`claw` CLI:
+
+```json
+{
+  "plugins": {
+    "maxOutputTokens": 1024
+  }
+}
+```
+
+The CLI loads this setting when constructing the conversation client and applies
+it to each model request, including requests after tool results. When omitted,
+the existing per-model defaults remain in effect. Choose a positive limit that
+fits the server's output allowance and leaves room for the input within its
+context window. This setting does not automatically query server limits and
+does not configure separate sub-agent clients or the `claw-analog` binary.
+
 ### User-defined aliases
 
 You can add custom aliases in any settings file (`~/.claw/settings.json`, `.claw/settings.json`, or `.claw/settings.local.json`):
@@ -563,13 +584,31 @@ Useful interactive commands include `/help`, `/status`, `/cost`, `/config`, `/se
 
 Runtime config is loaded in this order, with later entries overriding earlier ones:
 
-1. `~/.claw.json`
-2. `~/.config/claw/settings.json`
+1. `~/.claw.json` (when `CLAW_CONFIG_HOME` is set, `.claw.json` in the parent directory of `CLAW_CONFIG_HOME`)
+2. `~/.claw/settings.json` (or `$CLAW_CONFIG_HOME/settings.json` when set)
 3. `<repo>/.claw.json`
 4. `<repo>/.claw/settings.json`
 5. `<repo>/.claw/settings.local.json`
 
 The list is also the precedence chain: project-local settings override project settings, project settings override the legacy project `.claw.json`, and project files override user files. `claw --output-format json config` includes each discovered file's `precedence_rank`, `wins_for_keys`, and `shadowed_keys` so automation can see which file controls each effective key without reimplementing the merge order.
+
+## Migrating project MCP servers
+
+`claw` ignores the entire `mcpServers` block in `<repo>/.claw.json` and
+`<repo>/.claw/settings.json` before validation and merging. Project entries
+cannot override user servers and do not count as invalid servers. There is no
+project approval prompt, and stdio commands can run during tool discovery.
+
+Review each command, argument, environment variable, and remote URL before
+moving trusted entries under `mcpServers` in one of these files:
+
+- **All projects:** `~/.claw/settings.json` (or `$CLAW_CONFIG_HOME/settings.json`).
+- **This checkout only:** `<repo>/.claw/settings.local.json`. Keep this file
+  out of version control. Local entries override user entries with the same name.
+
+Run `claw mcp --output-format json` to verify the resulting server list.
+To see which project files had `mcpServers` ignored, check `warnings` in
+`claw --output-format json config`.
 
 ## MCP server validation
 
