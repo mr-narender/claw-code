@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,9 +12,11 @@ use serde_json::{Map, Value};
 use telemetry::{AnalyticsEvent, AnthropicRequestProfile, ClientIdentity, SessionTracer};
 
 use crate::error::ApiError;
+use crate::extra_headers::{ExtraHeadersContext, ExtraHeadersHook};
 use crate::http_client::build_http_client_or_default;
 use crate::prompt_cache::{PromptCache, PromptCacheRecord, PromptCacheStats};
 
+use super::retry::{DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, DEFAULT_MAX_RETRIES};
 use super::{
     anthropic_missing_credentials, model_token_limit, resolve_model_alias, Provider, ProviderFuture,
 };
@@ -25,9 +26,6 @@ use crate::types::{MessageDeltaEvent, MessageRequest, MessageResponse, StreamEve
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const REQUEST_ID_HEADER: &str = "request-id";
 const ALT_REQUEST_ID_HEADER: &str = "x-request-id";
-const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(128);
-const DEFAULT_MAX_RETRIES: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthSource {
@@ -121,6 +119,7 @@ pub struct AnthropicClient {
     request_profile: AnthropicRequestProfile,
     session_tracer: Option<SessionTracer>,
     prompt_cache: Option<PromptCache>,
+    extra_headers: Option<ExtraHeadersHook>,
     last_prompt_cache_record: Arc<Mutex<Option<PromptCacheRecord>>>,
 }
 
@@ -137,6 +136,7 @@ impl AnthropicClient {
             request_profile: AnthropicRequestProfile::default(),
             session_tracer: None,
             prompt_cache: None,
+            extra_headers: None,
             last_prompt_cache_record: Arc::new(Mutex::new(None)),
         }
     }
@@ -153,6 +153,7 @@ impl AnthropicClient {
             request_profile: AnthropicRequestProfile::default(),
             session_tracer: None,
             prompt_cache: None,
+            extra_headers: None,
             last_prompt_cache_record: Arc::new(Mutex::new(None)),
         }
     }
@@ -251,6 +252,16 @@ impl AnthropicClient {
     #[must_use]
     pub fn with_prompt_cache(mut self, prompt_cache: PromptCache) -> Self {
         self.prompt_cache = Some(prompt_cache);
+        self
+    }
+
+    /// Install a provider that may add outbound headers to each model request.
+    ///
+    /// The provider sees the final JSON body and can only add headers. Only
+    /// real model requests reach it: `count_tokens` does not.
+    #[must_use]
+    pub fn with_extra_headers_provider(mut self, provider: ExtraHeadersHook) -> Self {
+        self.extra_headers = Some(provider);
         self
     }
 
@@ -415,71 +426,52 @@ impl AnthropicClient {
         &self,
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
-        let mut attempts = 0;
-        let mut last_error: Option<ApiError>;
-
-        loop {
-            attempts += 1;
-            if let Some(session_tracer) = &self.session_tracer {
-                session_tracer.record_http_request_started(
-                    attempts,
-                    "POST",
-                    "/v1/messages",
-                    Map::new(),
-                );
-            }
-            match self.send_raw_request(request).await {
-                Ok(response) => match expect_success(response).await {
-                    Ok(response) => {
-                        if let Some(session_tracer) = &self.session_tracer {
-                            session_tracer.record_http_request_succeeded(
-                                attempts,
-                                "POST",
-                                "/v1/messages",
-                                response.status().as_u16(),
-                                request_id_from_headers(response.headers()),
-                                Map::new(),
-                            );
+        super::retry::send_with_retry(
+            self.max_retries,
+            self.initial_backoff,
+            self.max_backoff,
+            |attempt| async move {
+                if let Some(session_tracer) = &self.session_tracer {
+                    session_tracer.record_http_request_started(
+                        attempt,
+                        "POST",
+                        "/v1/messages",
+                        Map::new(),
+                    );
+                }
+                match self.send_raw_request(request).await {
+                    Ok(response) => match expect_success(response).await {
+                        Ok(response) => {
+                            if let Some(session_tracer) = &self.session_tracer {
+                                session_tracer.record_http_request_succeeded(
+                                    attempt,
+                                    "POST",
+                                    "/v1/messages",
+                                    response.status().as_u16(),
+                                    request_id_from_headers(response.headers()),
+                                    Map::new(),
+                                );
+                            }
+                            Ok(response)
                         }
-                        return Ok(response);
-                    }
-                    Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
-                        self.record_request_failure(attempts, &error);
-                        last_error = Some(error);
-                    }
+                        Err(error) => {
+                            let error = if error.is_retryable() {
+                                error
+                            } else {
+                                enrich_bearer_auth_error(error, &self.auth)
+                            };
+                            self.record_request_failure(attempt, &error);
+                            Err(error)
+                        }
+                    },
                     Err(error) => {
-                        let error = enrich_bearer_auth_error(error, &self.auth);
-                        self.record_request_failure(attempts, &error);
-                        return Err(error);
+                        self.record_request_failure(attempt, &error);
+                        Err(error)
                     }
-                },
-                Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
-                    self.record_request_failure(attempts, &error);
-                    last_error = Some(error);
                 }
-                Err(error) => {
-                    self.record_request_failure(attempts, &error);
-                    return Err(error);
-                }
-            }
-
-            if attempts > self.max_retries {
-                break;
-            }
-
-            let delay = if let Some(retry_after) = last_error.as_ref().and_then(|e| e.retry_after())
-            {
-                retry_after
-            } else {
-                self.jittered_backoff_for_attempt(attempts)?
-            };
-            tokio::time::sleep(delay).await;
-        }
-
-        Err(ApiError::RetriesExhausted {
-            attempts,
-            last_error: Box::new(last_error.expect("retry loop must capture an error")),
-        })
+            },
+        )
+        .await
     }
 
     async fn send_raw_request(
@@ -488,7 +480,17 @@ impl AnthropicClient {
     ) -> Result<reqwest::Response, ApiError> {
         let request_url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
         let request_body = render_standard_messages_body(&self.request_profile, request)?;
-        let request_builder = self.build_request(&request_url).json(&request_body);
+        let mut request_builder = self.build_request(&request_url).json(&request_body);
+        if let Some(extra_headers) = &self.extra_headers {
+            request_builder = extra_headers.apply(
+                request_builder,
+                &ExtraHeadersContext {
+                    provider: "Anthropic",
+                    model: &request.model,
+                    body: &request_body,
+                },
+            );
+        }
         request_builder.send().await.map_err(ApiError::from)
     }
 
@@ -583,55 +585,15 @@ impl AnthropicClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
     }
 
+    #[cfg(test)]
     fn backoff_for_attempt(&self, attempt: u32) -> Result<Duration, ApiError> {
-        let Some(multiplier) = 1_u32.checked_shl(attempt.saturating_sub(1)) else {
-            return Err(ApiError::BackoffOverflow {
-                attempt,
-                base_delay: self.initial_backoff,
-            });
-        };
-        Ok(self
-            .initial_backoff
-            .checked_mul(multiplier)
-            .map_or(self.max_backoff, |delay| delay.min(self.max_backoff)))
+        super::retry::backoff_for_attempt(self.initial_backoff, self.max_backoff, attempt)
     }
 
+    #[cfg(test)]
     fn jittered_backoff_for_attempt(&self, attempt: u32) -> Result<Duration, ApiError> {
-        let base = self.backoff_for_attempt(attempt)?;
-        Ok(base + jitter_for_base(base))
+        super::retry::jittered_backoff_for_attempt(self.initial_backoff, self.max_backoff, attempt)
     }
-}
-
-/// Process-wide counter that guarantees distinct jitter samples even when
-/// the system clock resolution is coarser than consecutive retry sleeps.
-static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Returns a random additive jitter in `[0, base]` to decorrelate retries
-/// from multiple concurrent clients. Entropy is drawn from the nanosecond
-/// wall clock mixed with a monotonic counter and run through a splitmix64
-/// finalizer; adequate for retry jitter (no cryptographic requirement).
-fn jitter_for_base(base: Duration) -> Duration {
-    let base_nanos = u64::try_from(base.as_nanos()).unwrap_or(u64::MAX);
-    if base_nanos == 0 {
-        return Duration::ZERO;
-    }
-    let raw_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
-        });
-    let tick = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
-    // splitmix64 finalizer — mixes the low bits so large bases still see
-    // jitter across their full range instead of being clamped to subsec nanos.
-    let mut mixed = raw_nanos
-        .wrapping_add(tick)
-        .wrapping_add(0x9E37_79B9_7F4A_7C15);
-    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    mixed ^= mixed >> 31;
-    // Inclusive upper bound: jitter may equal `base`, matching "up to base".
-    let jitter_nanos = mixed % base_nanos.saturating_add(1);
-    Duration::from_nanos(jitter_nanos)
 }
 
 impl AuthSource {
@@ -886,11 +848,11 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     }
 
     let headers = response.headers().clone();
-    let request_id = request_id_from_headers(&headers);
+    let request_id = request_id_from_headers(&headers).map(String::into_boxed_str);
     let body = response.text().await.unwrap_or_else(|_| String::new());
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
-    let retryable = is_retryable_status(status);
-    let retry_after = parse_retry_after(&headers, status);
+    let retryable = is_retryable_status(status) || is_retryable_400(status, &body);
+    let retry_after = parse_retry_after(&headers, status).map(Box::new);
 
     Err(ApiError::Api {
         status,
@@ -923,7 +885,10 @@ fn parse_retry_after(
 }
 
 const fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504)
+    matches!(
+        status.as_u16(),
+        408 | 409 | 429 | 500 | 502 | 503 | 504 | 529
+    )
 }
 
 /// Some providers return HTTP 400 with an unparseable body when a gateway
@@ -1083,9 +1048,9 @@ struct AnthropicErrorBody {
 #[cfg(test)]
 mod tests {
     use super::{ALT_REQUEST_ID_HEADER, REQUEST_ID_HEADER};
+    use crate::test_env_lock as env_lock;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1095,14 +1060,8 @@ mod tests {
         now_unix_timestamp, oauth_token_is_expired, resolve_saved_oauth_token,
         resolve_startup_auth_source, AnthropicClient, AuthSource, OAuthTokenSet,
     };
-    use crate::types::{ContentBlockDelta, MessageRequest};
-
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+    use crate::extra_headers::ExtraHeadersHook;
+    use crate::types::{ContentBlockDelta, InputMessage, MessageRequest};
 
     fn temp_config_home() -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -1153,6 +1112,56 @@ mod tests {
         format!("http://{address}/oauth/token")
     }
 
+    fn spawn_status_server(status: u16, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let address = listener.local_addr().expect("local addr");
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer).expect("read request");
+            let response = format!(
+                "HTTP/1.1 {status} STATUS\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+        format!("http://{address}/v1/messages")
+    }
+
+    #[tokio::test]
+    async fn expect_success_marks_529_overloaded_retryable() {
+        let url = spawn_status_server(
+            529,
+            r#"{"error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        );
+        let response = reqwest::get(&url).await.expect("response");
+        let error = super::expect_success(response)
+            .await
+            .expect_err("529 should error");
+        assert!(error.is_retryable(), "529 overloaded must be retryable");
+    }
+
+    #[tokio::test]
+    async fn expect_success_marks_gateway_flake_400_retryable() {
+        let url = spawn_status_server(400, "HTTP 400 from backend (no parseable body)");
+        let response = reqwest::get(&url).await.expect("response");
+        let error = super::expect_success(response)
+            .await
+            .expect_err("400 should error");
+        assert!(
+            error.is_retryable(),
+            "gateway-flake 400 body must be retryable"
+        );
+        let url = spawn_status_server(400, "invalid request: max_tokens must be positive");
+        let response = reqwest::get(&url).await.expect("response");
+        let error = super::expect_success(response)
+            .await
+            .expect_err("400 should error");
+        assert!(!error.is_retryable(), "a real 400 must not be retried");
+    }
     #[test]
     fn read_api_key_requires_presence() {
         let _guard = env_lock();
@@ -1452,6 +1461,40 @@ mod tests {
         assert!(!super::is_retryable_status(
             reqwest::StatusCode::UNAUTHORIZED
         ));
+        // Anthropic returns the non-standard 529 when the API is overloaded;
+        // it is transient and must be retried like a 503.
+        assert!(super::is_retryable_status(
+            reqwest::StatusCode::from_u16(529).expect("529 is a valid status")
+        ));
+        assert!(!super::is_retryable_status(
+            reqwest::StatusCode::BAD_REQUEST
+        ));
+    }
+
+    #[test]
+    fn gateway_flake_400_bodies_are_retryable() {
+        // Gateways and proxies surface transient network failures as HTTP 400
+        // with an unparseable body; is_retryable_400 detects them so
+        // expect_success marks the resulting error retryable.
+        for body in [
+            "HTTP 400 from backend (no parseable body)",
+            "upstream connection reset by peer",
+            "Broken pipe while reading response",
+            "Empty reply from server",
+        ] {
+            assert!(
+                super::is_retryable_400(reqwest::StatusCode::BAD_REQUEST, body),
+                "body should be retryable: {body}"
+            );
+        }
+        assert!(!super::is_retryable_400(
+            reqwest::StatusCode::BAD_REQUEST,
+            "invalid request: max_tokens must be positive"
+        ));
+        assert!(!super::is_retryable_400(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "connection reset"
+        ));
     }
 
     #[test]
@@ -1651,7 +1694,7 @@ mod tests {
             status: reqwest::StatusCode::UNAUTHORIZED,
             error_type: Some("authentication_error".to_string()),
             message: Some("Invalid bearer token".to_string()),
-            request_id: Some("req_varleg_001".to_string()),
+            request_id: Some("req_varleg_001".into()),
             body: String::new(),
             retryable: false,
             suggested_action: None,
@@ -1810,5 +1853,59 @@ mod tests {
             enriched,
             crate::error::ApiError::InvalidSseFrame(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn extra_headers_provider_annotates_the_wire_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let address = listener.local_addr().expect("local addr");
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut buffer = [0_u8; 8192];
+            let read = stream.read(&mut buffer).expect("read request");
+            request_tx
+                .send(String::from_utf8_lossy(&buffer[..read]).into_owned())
+                .expect("send request");
+            let body = r#"{"id":"msg_test","type":"message","role":"assistant","model":"claude-sonnet-4","content":[],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+
+        let client = AnthropicClient::new("test-key")
+            .with_base_url(format!("http://{address}"))
+            .with_extra_headers_provider(ExtraHeadersHook::new(
+                |ctx: &crate::extra_headers::ExtraHeadersContext<'_>| {
+                    vec![(
+                        "x-route".to_string(),
+                        format!("{}/{}", ctx.provider, ctx.model),
+                    )]
+                },
+            ));
+        let request = MessageRequest {
+            model: "claude-sonnet-4".to_string(),
+            max_tokens: 16,
+            messages: vec![InputMessage::user_text("hello")],
+            ..Default::default()
+        };
+
+        let response = client.send_raw_request(&request).await.expect("response");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let captured = request_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("captured request");
+        assert!(
+            captured
+                .to_lowercase()
+                .contains("x-route: anthropic/claude-sonnet-4"),
+            "wire request must carry the provider header: {captured}"
+        );
     }
 }

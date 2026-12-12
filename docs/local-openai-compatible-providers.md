@@ -2,7 +2,7 @@
 
 This guide covers two common offline/local workflows:
 
-1. running Claw against an OpenAI-compatible local model server such as Ollama, llama.cpp, or vLLM; and
+1. running Claw against an OpenAI-compatible local model server such as Ollama, LM Studio, llama.cpp, or vLLM; and
 2. installing local skills from disk so Claw can discover them without network access.
 
 ## Claw is not Claude-only
@@ -25,7 +25,8 @@ Routing notes:
 
 - Use the `openai/` prefix for OpenAI-compatible gateways when you need prefix routing to win over ambient Anthropic credentials, for example `--model "openai/gpt-4.1-mini"` with OpenRouter.
 - For local servers, prefer the exact model ID reported by the server (`qwen3:latest`, `llama3.2`, etc.). If your local gateway exposes slash-containing IDs, prefix the exact slug with `local/` so Claw routes through OpenAI-compatible transport while sending the rest verbatim, for example `--model "local/Qwen/Qwen2.5-Coder-7B-Instruct"`.
-- If you have multiple provider keys in your environment, `OPENAI_BASE_URL` plus local-looking tags such as `llama3.2` or `qwen2.5-coder:7b` selects the local OpenAI-compatible route; use `local/` for slash-containing local IDs.
+- When `OPENAI_BASE_URL` points at a loopback or private-network address (`localhost`, `127.0.0.1`, `10.x`, `192.168.x`, `172.16-31.x`), Claw accepts **any** non-empty model name — bare aliases like `mistral` work with no dot, colon, or slash required. This covers LM Studio and llama.cpp server setups that register models under a plain `--alias`, not just Ollama-style tagged names (`llama3.2`, `qwen2.5-coder:7b`). `local/` is still needed only to preserve slash-containing IDs verbatim (e.g. Hugging Face repo IDs for vLLM/mlx-lm).
+- Against a remote/hosted OpenAI-compatible gateway (not local/private), Claw keeps the stricter `provider/model` or dot/colon-tag requirement so a mistyped bare name doesn't silently route to a paid hosted API.
 - Tool workflows need model/server support for OpenAI-compatible tool calls. Plain prompt smoke tests can pass even when slash/tool workflows still fail because the server returns an incompatible tool-call shape.
 
 ## Raw `/v1/chat/completions` smoke test
@@ -81,6 +82,17 @@ export OPENAI_API_KEY="local-dev-token"
 claw --model "qwen2.5-coder" prompt "Reply exactly HELLO_WORLD_123"
 ```
 
+## LM Studio
+
+Start LM Studio's local server (Developer tab → Start Server, default port `1234`), or headless via `lms server start`. LM Studio commonly serves models under a bare alias with no dot or colon (for example `mistral-7b-instruct` or a custom name set in the model settings).
+
+```bash
+export OPENAI_BASE_URL="http://127.0.0.1:1234/v1"
+claw --model "mistral-7b-instruct" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+`OPENAI_API_KEY` can stay unset for LM Studio's default authless local server. Use the exact model identifier LM Studio reports (check `curl $OPENAI_BASE_URL/models`) if the bare alias above doesn't match what you loaded.
+
 ## vLLM or another OpenAI-compatible server
 
 Start vLLM with an OpenAI-compatible API server:
@@ -117,6 +129,396 @@ claw --model "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit" prompt "Reply exactl
 ```
 
 mlx-lm serves models under their full Hugging Face repo ID. Use the exact `id` field from `curl $OPENAI_BASE_URL/models` for `--model`. A bare name like `qwen2.5-coder-7b-instruct` will fail model resolution before the request ever reaches the server.
+
+## OmniRoute and other remote OpenAI-compatible gateways
+
+[OmniRoute](https://github.com/diegosouzapw/OmniRoute) is a third-party OpenAI-compatible AI gateway that can route requests to multiple providers. To use any remote OpenAI-compatible gateway with Claw, set `OPENAI_BASE_URL` to the gateway's `/v1` endpoint and provide your API key:
+
+```bash
+export OPENAI_BASE_URL="https://api.omniroute.ai/v1"
+export OPENAI_API_KEY="your-omniroute-api-key"
+claw --model "gpt-4" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+To find the available model IDs on your gateway, use the `/models` endpoint:
+
+```bash
+curl -sS "$OPENAI_BASE_URL/models" \
+  -H "Authorization: Bearer $OPENAI_API_KEY" | jq '.data[].id'
+```
+
+For local configuration, see your gateway's documentation for the correct base URL, API key format, and available model IDs. The same OPENAI_BASE_URL + OPENAI_API_KEY pattern applies to any OpenAI-compatible remote gateway.
+
+## LLMTR
+
+[LLMTR](https://llmtr.com) is an OpenAI-compatible gateway. Use the same client: set `OPENAI_BASE_URL` to `https://llmtr.com/v1` and `OPENAI_API_KEY` to a bearer key (`llmtr-...`).
+
+```bash
+export OPENAI_BASE_URL="https://llmtr.com/v1"
+export OPENAI_API_KEY="llmtr-..."
+claw --model "local/llmtr/qwen3-8-27b" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Send the catalog id unchanged. `llmtr/qwen3-8-27b` already starts with the gateway name, so that prefix stays on the wire. The `local/` hatch only selects the OpenAI-compatible transport and is removed before the request. A bare `qwen/` or `qwen-` name is a DashScope route and will not reach LLMTR, so vendor-prefixed ids need the same hatch: `local/<vendor>/<model>`.
+
+Claw asks for up to 64,000 output tokens on these routes. LLMTR rejects a request whose `max_tokens` is above the model's output limit, so pick a model that allows at least that much. `llmtr/qwen3-8-27b` allows 262,144. Each model's limit is listed as `top_provider.max_completion_tokens` in the catalog below.
+
+The public model list does not need a key:
+
+```bash
+curl -sS "https://llmtr.com/v1/models" \
+  | jq -r '.data[] | "\(.id)\t\(.top_provider.max_completion_tokens)"'
+```
+
+## MartLLM
+
+[MartLLM](https://martllm.com) is a pay-as-you-go OpenAI-compatible gateway (prepaid, no free tier). Set `OPENAI_BASE_URL` to `https://api.martllm.com/v1` and `OPENAI_API_KEY` to a bearer key (`ull_...`).
+
+```bash
+export OPENAI_BASE_URL="https://api.martllm.com/v1"
+export OPENAI_API_KEY="ull_..."
+claw --model "local/deepseek/deepseek-v4-flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+MartLLM ids are vendor-prefixed (`deepseek/deepseek-v4-flash`, `moonshotai/kimi-k2.6`, `qwen/qwen3.8-flash`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the catalog id goes out unchanged. Some prefixes would otherwise pick a native route; a bare `qwen/qwen3.8-flash`, for example, goes to DashScope and asks for `DASHSCOPE_API_KEY`.
+
+Claw asks for up to 64,000 output tokens on these routes. MartLLM does not reject that on a model with a smaller output limit (for example `aion-labs/aion-3-0-mini`, 32,768); the answer is simply bounded by the model's limit, listed as `max_output_tokens` in the catalog below.
+
+The public model list does not need a key:
+
+```bash
+curl -sS "https://api.martllm.com/v1/models" \
+  | jq -r '.data[] | "\(.id)\t\(.max_output_tokens)"'
+```
+
+## Standard Compute
+
+[Standard Compute](https://standardcompute.com) is an OpenAI-compatible gateway. Set `OPENAI_BASE_URL` to `https://api.stdcmpt.com/v1` and `OPENAI_API_KEY` to your Standard Compute key.
+
+```bash
+export STANDARDCOMPUTE_API_KEY="your-standardcompute-api-key"
+export OPENAI_BASE_URL="https://api.stdcmpt.com/v1"
+export OPENAI_API_KEY="$STANDARDCOMPUTE_API_KEY"
+claw --model "local/StandardCompute" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+`StandardCompute` is the routed model: the router picks from the models enabled on your account using your quality preference, so harder tasks go to stronger models and simpler ones to cheaper models ([routing docs](https://docs.standardcompute.com/models#smart-routing)). It is a bare name on a remote gateway, so it needs the `local/` hatch, which selects the OpenAI-compatible transport and is removed before the request.
+
+To pin one model, use a vendor-prefixed id from the catalog with the same hatch, for example `--model "local/deepseek/deepseek-v4-flash"`. A bare vendor prefix can pick a native route instead of the gateway.
+
+The public model list does not need a key:
+
+```bash
+curl -sS "https://api.stdcmpt.com/v1/models" | jq -r '.data[].id'
+```
+
+See the [Standard Compute docs](https://docs.standardcompute.com) for keys and account setup.
+
+## HopBase
+
+[HopBase](https://hop-base.com) is an OpenAI-compatible API for Claude, GPT, GLM, DeepSeek, Qwen, and other model families. Set `OPENAI_BASE_URL` to `https://api.hop-base.com/v1` and `OPENAI_API_KEY` to your HopBase key.
+
+```bash
+export HOPBASE_API_KEY="your-hopbase-api-key"
+export OPENAI_BASE_URL="https://api.hop-base.com/v1"
+export OPENAI_API_KEY="$HOPBASE_API_KEY"
+claw --model "local/glm-5.3-flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+HopBase ids are bare names without a vendor prefix (`glm-5.3-flash`, `gpt-5.6-luna`, `claude-sonnet-5-5`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the id goes out unchanged. Without it, a bare `claude-` id picks the native Anthropic route, and a bare `qwen-` or `kimi-` id goes to DashScope.
+
+The model list needs your key and shows the ids that key can call:
+
+```bash
+curl -sS "https://api.hop-base.com/v1/models" \
+  -H "Authorization: Bearer $OPENAI_API_KEY" | jq -r '.data[].id'
+```
+
+See the [HopBase docs](https://hop-base.com/en/docs) for keys and account setup.
+
+## Requesty
+
+[Requesty](https://www.requesty.ai) is an OpenAI-compatible gateway that routes to first-party providers such as OpenAI, Anthropic, and Google. Set `OPENAI_BASE_URL` to `https://router.requesty.ai/v1` (or `https://router.eu.requesty.ai/v1` for the EU endpoint) and `OPENAI_API_KEY` to your Requesty key.
+
+```bash
+export REQUESTY_API_KEY="your-requesty-api-key"
+export OPENAI_BASE_URL="https://router.requesty.ai/v1"
+export OPENAI_API_KEY="$REQUESTY_API_KEY"
+claw --model "local/anthropic/claude-sonnet-5-5" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Requesty ids are vendor-prefixed (`openai/gpt-4o-mini`, `anthropic/claude-sonnet-5-5`, `google/gemini-3.6-flash`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the catalog id goes out unchanged. Without it, an `anthropic/` id picks the native Anthropic route and asks for `ANTHROPIC_API_KEY`.
+
+Requesty also serves the Anthropic Messages API, so the native route works as well: set `ANTHROPIC_BASE_URL` to `https://router.requesty.ai` (no `/v1`) and `ANTHROPIC_API_KEY` to the same key, then run `--model "anthropic/claude-sonnet-5-5"`.
+
+The public model list does not need a key:
+
+```bash
+curl -sS "https://router.requesty.ai/v1/models" \
+  | jq -r '.data[] | "\(.id)\t\(.max_output_tokens)"'
+```
+
+See the [Requesty docs](https://docs.requesty.ai) for keys and account setup.
+
+## WorldRouter
+
+[WorldRouter](https://www.worldrouter.ai) is an OpenAI-compatible gateway for Claude, GPT, Gemini, DeepSeek, Kimi, and GLM models. Set `OPENAI_BASE_URL` to `https://inference-api.worldrouter.ai/v1` and `OPENAI_API_KEY` to your WorldRouter key.
+
+```bash
+export WORLDROUTER_API_KEY="your-worldrouter-api-key"
+export OPENAI_BASE_URL="https://inference-api.worldrouter.ai/v1"
+export OPENAI_API_KEY="$WORLDROUTER_API_KEY"
+claw --model "local/deepseek-v4-flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+WorldRouter ids are bare names without a vendor prefix (`deepseek-v4-flash`, `gpt-5.4`, `claude-sonnet-5-5`, `gemini-4-neon`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the id goes out unchanged. Without it, a bare `claude-` id picks the native Anthropic route and asks for `ANTHROPIC_API_KEY`.
+
+WorldRouter also serves the Anthropic Messages API, so the native route works as well: set `ANTHROPIC_BASE_URL` to `https://inference-api.worldrouter.ai` (no `/v1`) and `ANTHROPIC_API_KEY` to the same key, then run `--model "claude-sonnet-5-5"`.
+
+The model list needs your key and shows the ids that key can call:
+
+```bash
+curl -sS "https://inference-api.worldrouter.ai/v1/models" \
+  -H "Authorization: Bearer $OPENAI_API_KEY" | jq -r '.data[].id'
+```
+
+See the [WorldRouter quickstart](https://www.worldrouter.ai/docs/quickstart) for keys and account setup.
+
+## onomeo
+
+[onomeo](https://onomeo.com) is an OpenAI-compatible gateway for Claude, GPT, Gemini and DeepSeek models. Set `OPENAI_BASE_URL` to `https://onomeo.com/v1` and `OPENAI_API_KEY` to your onomeo key.
+
+```bash
+export ONOMEO_API_KEY="your-onomeo-api-key"
+export OPENAI_BASE_URL="https://onomeo.com/v1"
+export OPENAI_API_KEY="$ONOMEO_API_KEY"
+claw --model "local/deepseek-v4.1-flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+onomeo ids are bare names without a vendor prefix (`deepseek-v4.1-flash`, `claude-sonnet-5.5`, `gpt-6.2-sol`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the id goes out unchanged. Without it, a bare `claude-` id picks the native Anthropic route and asks for `ANTHROPIC_API_KEY`.
+
+onomeo also serves the Anthropic Messages API, so the native route works as well: set `ANTHROPIC_BASE_URL` to `https://onomeo.com` (no `/v1`) and `ANTHROPIC_API_KEY` to the same key, then run `--model "claude-sonnet-5.5"`.
+
+The model list needs your key and shows the ids that key can call:
+
+```bash
+curl -sS "https://onomeo.com/v1/models" \
+  -H "Authorization: Bearer $OPENAI_API_KEY" | jq -r '.data[].id'
+```
+
+See the [onomeo integration guides](https://onomeo.com/integrations) for keys and account setup.
+
+## Straitly
+
+[Straitly](https://straitly.ai) is an AI gateway with one OpenAI-compatible API key for 150+ models, including Claude, GPT, Gemini, Grok and DeepSeek. Set `OPENAI_BASE_URL` to `https://api.straitly.ai/v1` and `OPENAI_API_KEY` to your Straitly key.
+
+```bash
+export STRAITLY_API_KEY="your-straitly-api-key"
+export OPENAI_BASE_URL="https://api.straitly.ai/v1"
+export OPENAI_API_KEY="$STRAITLY_API_KEY"
+claw --model "local/deepseek/deepseek-v4-1-flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Straitly ids are vendor-prefixed (`owner/model`, such as `deepseek/deepseek-v4-1-flash`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the catalog id goes out unchanged. Without it, an id that starts with `anthropic/` picks the native Anthropic route and asks for `ANTHROPIC_API_KEY`.
+
+Claw asks for up to 64,000 output tokens on these routes, so pick a model whose output limit is at least that. `deepseek/deepseek-v4-1-flash` allows 1,048,576. Each model's limit is listed as `top_provider.max_completion_tokens` in the catalog below.
+
+The public model list does not need a key:
+
+```bash
+curl -sS "https://api.straitly.ai/v1/models" \
+  | jq -r '.data[] | "\(.id)\t\(.context_length)\t\(.top_provider.max_completion_tokens)"'
+```
+
+See the [Straitly quickstart](https://straitly.ai/docs/quickstart) for keys and account setup.
+
+## TeamoRouter
+
+[TeamoRouter](https://teamorouter.com) is an OpenAI-compatible gateway for GLM, Kimi, DeepSeek, Qwen, Claude, GPT, Gemini and other model families behind one key. Set `OPENAI_BASE_URL` to `https://api.teamorouter.com/v1` and `OPENAI_API_KEY` to your TeamoRouter key.
+
+```bash
+export TEAMOROUTER_API_KEY="your-teamorouter-api-key"
+export OPENAI_BASE_URL="https://api.teamorouter.com/v1"
+export OPENAI_API_KEY="$TEAMOROUTER_API_KEY"
+claw --model "local/glm-5.3" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+TeamoRouter ids are bare names without a vendor prefix (`glm-5.3`, `deepseek-v4-flash`, `claude-sonnet-5-5`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the id goes out unchanged. Without it, a bare `claude-` id picks the native Anthropic route, and a bare `qwen` or `kimi` id goes to DashScope.
+
+Claw asks for up to 64,000 output tokens on these routes. `glm-5.3`, `deepseek-v4-flash` and `claude-sonnet-5-5` accept that; models with a lower cap list it as `max_output_tokens` in the public catalog, which does not need a key:
+
+```bash
+curl -sS "https://api.teamorouter.com/v1/models/pricing" \
+  | jq -r '.models[] | "\(.id)\t\(.context_window)\t\(.max_output_tokens)"'
+```
+
+See the [TeamoRouter docs](https://teamorouter.com/docs) for keys and account setup.
+
+## TrustedRouter
+
+[TrustedRouter](https://trustedrouter.com) is an OpenAI-compatible gateway that routes to Anthropic, OpenAI, Google, DeepSeek and other providers behind one key. Set `OPENAI_BASE_URL` to `https://api.trustedrouter.com/v1` and `OPENAI_API_KEY` to your TrustedRouter key.
+
+```bash
+export TRUSTEDROUTER_API_KEY="your-trustedrouter-api-key"
+export OPENAI_BASE_URL="https://api.trustedrouter.com/v1"
+export OPENAI_API_KEY="$TRUSTEDROUTER_API_KEY"
+claw --model "local/deepseek/deepseek-v4-flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+TrustedRouter ids are vendor-prefixed (`deepseek/deepseek-v4-flash`, `anthropic/claude-sonnet-4.5`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the catalog id goes out unchanged. Without it, an `anthropic/` id picks the native Anthropic route and asks for `ANTHROPIC_API_KEY`. The routed model `trustedrouter/auto`, which picks a model per request, takes the same hatch: `--model "local/trustedrouter/auto"`.
+
+Claw asks for up to 64,000 output tokens on these routes, so pick a model whose output limit is at least that. `deepseek/deepseek-v4-flash` allows 393,216. Each model's limit is listed as `top_provider.max_completion_tokens` in the catalog below.
+
+The public model list does not need a key:
+
+```bash
+curl -sS "https://api.trustedrouter.com/v1/models" \
+  | jq -r '.data[] | "\(.id)\t\(.context_length)\t\(.top_provider.max_completion_tokens)"'
+```
+
+See the [TrustedRouter docs](https://trustedrouter.com/docs) for keys and account setup.
+
+## Impact Relay
+
+[Impact Relay](https://impact-relay.com) is a pay-per-token OpenAI-compatible gateway with one key and one prepaid balance for GPT, Claude, Gemini, Grok and other models. Set `OPENAI_BASE_URL` to `https://api.impact-relay.com/v1` and `OPENAI_API_KEY` to your Impact Relay key (`sk-imp-...`).
+
+```bash
+export IMPACT_RELAY_API_KEY="sk-imp-..."
+export OPENAI_BASE_URL="https://api.impact-relay.com/v1"
+export OPENAI_API_KEY="$IMPACT_RELAY_API_KEY"
+claw --model "local/deepseek-v4.1-flash-free" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Impact Relay ids are bare names without a vendor prefix (`gpt-6.2-sol`, `claude-sonnet-5-5`, `grok-4.7`, `deepseek-v4.1-flash-free`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the id goes out unchanged. Without it, a bare `claude-` id picks the native Anthropic route, a bare `grok-` id goes to xAI, and a bare `kimi-` id goes to DashScope.
+
+Claw asks for up to 64,000 output tokens on these routes. Impact Relay does not reject that on a model with a smaller output limit (for example `deepseek-v4.1-flash-free`, 32,000); the answer is simply bounded by the model's limit, listed as `max_output_tokens` in the catalog below. Ids that end in `-free` are priced at zero.
+
+The public model list does not need a key:
+
+```bash
+curl -sS "https://api.impact-relay.com/v1/models" \
+  | jq -r '.data[] | "\(.id)\t\(.context_length)\t\(.max_output_tokens)"'
+```
+
+See the [Impact Relay docs](https://impact-relay.com/docs) for keys and account setup.
+
+## Infer
+
+[Infer](https://infer.flow7.org) is a prepaid OpenAI-compatible API for GPT, Claude, Gemini, Grok and other models, with up to four routes per model. Set `OPENAI_BASE_URL` to `https://infer.flow7.org/v1` and `OPENAI_API_KEY` to your Infer key.
+
+```bash
+export INFER_API_KEY="your-infer-api-key"
+export OPENAI_BASE_URL="https://infer.flow7.org/v1"
+export OPENAI_API_KEY="$INFER_API_KEY"
+claw --model "local/infer/gpt-6.2-sol:low-cost" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Infer ids are `infer/<model>:<route>` (`infer/gpt-6.2-sol:low-cost`, `infer/claude-sonnet-5-5:low-cost`, `infer/grok-4.7:low-cost`). The suffix picks the route: `:low-cost`, `:balanced`, `:stable` or `:official` (see the [routes table](https://infer.flow7.org/docs)). Put `local/` in front of every id: the hatch selects the OpenAI-compatible transport and is removed, so the catalog id goes out unchanged, `infer/` prefix included.
+
+Claw asks for up to 64,000 output tokens on these routes, or 32,000 when the id contains `opus`. The three ids above allow 128,000 or more. Each model's limit is the last column of the catalog command below.
+
+Claw sends no reasoning setting unless you pass `--reasoning-effort`. It does not send Infer's `reasoning_details` record back after a tool call, so tool sessions with reasoning turned on were not checked.
+
+The public catalog does not need a key:
+
+```bash
+curl -sS "https://infer.flow7.org/api/public/catalog" \
+  | jq -r '.models[] | select(.kind | endswith("generation") | not) | .runtime as $r | .tiers[] | select(.available) | "\(.selector)\t\($r.max_context_tokens)\t\($r.max_output_tokens)"'
+```
+
+See the [Infer docs](https://infer.flow7.org/docs) for keys and account setup.
+
+## TopxAI
+
+[TopxAI](https://api.topxai.xyz) provides the TopxAI text models `topx-pip` (fast), `topx-arc` (balanced) and `topx-orb` (most capable) through an OpenAI-compatible API, billed in USD per model from prepaid credit or a monthly plan. Set `OPENAI_BASE_URL` to `https://api.topxai.xyz/v1` and `OPENAI_API_KEY` to your TopxAI key.
+
+```bash
+export TOPXAI_API_KEY="your-topxai-api-key"
+export OPENAI_BASE_URL="https://api.topxai.xyz/v1"
+export OPENAI_API_KEY="$TOPXAI_API_KEY"
+claw --model "local/topx-arc" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+TopxAI ids are bare names without a vendor prefix (`topx-pip`, `topx-arc`, `topx-orb`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the id goes out unchanged. Without it, Claw rejects a bare hosted id that has no `provider/` prefix and no dot or colon tag.
+
+Claw asks for up to 64,000 output tokens on these routes. All three models allow 128,000 output tokens and a 1,000,000-token context window, listed by the public price feed, which does not need a key:
+
+```bash
+curl -sS "https://api.topxai.xyz/api/pricing" \
+  | jq -r '.data[] | "\(.model_name)\t\(.context_window)\t\(.max_output)"'
+```
+
+`GET /v1/models` with your key lists the ids that key can call. See the [TopxAI API key guide](https://api.topxai.xyz/docs/create-an-api-key-and-choose-a-route) for keys and [pricing](https://api.topxai.xyz/pricing) for prices.
+
+## bf16.ai
+
+[bf16.ai](https://bf16.ai) provides an OpenAI-compatible API at `https://api.bf16.ai/v1` (plus an Anthropic Messages endpoint at `https://api.bf16.ai` without `/v1`) for 1M-context uncensored open-weight models and smart-router aliases, billed pay-per-token in USD from prepaid credit. Set `OPENAI_BASE_URL` to `https://api.bf16.ai/v1` and `OPENAI_API_KEY` to your bf16.ai key (`sk-bf16-v1-...`).
+
+```bash
+export BF16_API_KEY="sk-bf16-v1-..."
+export OPENAI_BASE_URL="https://api.bf16.ai/v1"
+export OPENAI_API_KEY="$BF16_API_KEY"
+claw --model "local/deepseek/deepseek-v4.1-flash-uncensored" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+bf16.ai model ids are slash-prefixed (`deepseek/deepseek-v4.1-flash-uncensored`, `deepseek/deepseek-v4.1-flash-uncensored-fast`, `zai-org/glm-5.3-uncensored`, `zai-org/glm-5.3-flash-uncensored`, `moonshotai/kimi-k3.1-pro-uncensored`, `qwen/qwen4-35b-a3b-uncensored`, `bf16/deepseek-v4.1-flash-1017-exl3-2.5bpw`), along with smart-router aliases (`bf16/auto`, `bf16/auto:fast`, `bf16/auto:coding`, `bf16/auto:reasoning`). Put `local/` in front of every id: the hatch selects the OpenAI-compatible transport and is removed, so the exact catalog id goes out unchanged.
+
+Claw asks for up to 64,000 output tokens on these routes. Every model and router alias in the bf16.ai catalog has a 1,048,576-token context window and an output limit of at least 65,536 tokens (`65,536` for `bf16/auto*` and `bf16/deepseek-v4.1-flash-1017-exl3-2.5bpw`, `130,000` for `deepseek/deepseek-v4.1-flash-uncensored*`, and `131,072` for `zai-org/*`, `moonshotai/*`, and `qwen/*`).
+
+The public model list does not need a key:
+
+```bash
+curl -sS "https://api.bf16.ai/v1/models" \
+  | jq -r '.data[] | "\(.id)\t\(.context_length)\t\(.max_output_tokens)"'
+```
+
+See the [bf16.ai docs](https://bf16.ai/docs) for setup details, [API Keys](https://bf16.ai/dashboard/keys) to create a key, and [pricing](https://bf16.ai/pricing) for per-model rates.
+
+## Lunomi
+
+[Lunomi](https://lunomi.io) provides an OpenAI-compatible API at `https://api.lunomi.io/v1` (plus an Anthropic Messages endpoint at `https://api.lunomi.io` without `/v1`) for 1M-context uncensored open-weight models (`deepseek-v4.1-flash-uncensored`, `deepseek-v4.1-flash-uncensored-nothink`, `qwen4-35b-a3b-uncensored`, and `qwen4-35b-a3b-uncensored-nothink`), billed pay-per-token in USD from prepaid credit. Set `OPENAI_BASE_URL` to `https://api.lunomi.io/v1` and `OPENAI_API_KEY` to your Lunomi key.
+
+```bash
+export LUNOMI_API_KEY="your-lunomi-api-key"
+export OPENAI_BASE_URL="https://api.lunomi.io/v1"
+export OPENAI_API_KEY="$LUNOMI_API_KEY"
+claw --model "local/deepseek-v4.1-flash-uncensored" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Lunomi model ids are bare names without a vendor prefix (`deepseek-v4.1-flash-uncensored`, `deepseek-v4.1-flash-uncensored-nothink`, `qwen4-35b-a3b-uncensored`, `qwen4-35b-a3b-uncensored-nothink`). Put `local/` in front of every id: the hatch selects the OpenAI-compatible transport and is removed, so the exact id goes out unchanged (without `local/`, Claw rejects bare hosted ids such as `qwen4-35b-a3b-uncensored` that have no `provider/` prefix and no dot or colon tag).
+
+All four models support a 1,048,576-token context window and up to 32,768 output tokens. `GET /v1/models` requires your API key and lists the available model ids:
+
+```bash
+curl -sS "https://api.lunomi.io/v1/models" \
+  -H "Authorization: Bearer $LUNOMI_API_KEY" \
+  | jq -r '.data[].id'
+```
+
+See the [Lunomi docs](https://lunomi.io/docs) for setup details, [API Keys](https://lunomi.io/keys) to create a key, and [pricing](https://lunomi.io/pricing) for per-model rates.
+
+## Atlara
+
+[Atlara](https://atlara.ai) is a local-first, OpenAI-compatible AI API: the Atlara desktop app runs open models on your own computer, and `https://api.atlara.ai/v1` serves open and proprietary models in the cloud with one key. Set `OPENAI_BASE_URL` to `https://api.atlara.ai/v1` and `OPENAI_API_KEY` to your Atlara key.
+
+```bash
+export ATLARA_API_KEY="your-atlara-api-key"
+export OPENAI_BASE_URL="https://api.atlara.ai/v1"
+export OPENAI_API_KEY="$ATLARA_API_KEY"
+claw --model "local/DeepSeek-V4.1-Flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Atlara model ids are mostly bare names (`DeepSeek-V4.1-Flash`, `GLM-5.3`, `claude-haiku-5.5`), with a few vendor-prefixed ones (`deepseek/deepseek-v4-flash`). Put `local/` in front of every id: the hatch selects the OpenAI-compatible transport and is removed, so the exact id goes out unchanged.
+
+Claw asks for up to 64,000 output tokens on these routes, or 32,000 when the id contains `opus`. For ids that start with `deepseek-v4` after the last slash (case-insensitive, so `DeepSeek-V4.1-Flash` too), Claw also sends `thinking: {"type": "enabled"}` and echoes `reasoning_content` in later turns; Atlara accepts both.
+
+`GET /v1/models` requires your API key and lists the available model ids. The list also includes some image, embedding and audio models; use a chat model with Claw:
+
+```bash
+curl -sS "https://api.atlara.ai/v1/models"   -H "Authorization: Bearer $ATLARA_API_KEY"   | jq -r '.data[].id'
+```
+
+See the [Atlara API docs](https://cloud.atlara.ai/docs) for setup details; keys are created in the [Atlara dashboard](https://cloud.atlara.ai).
 
 ## Local skills install from disk
 
