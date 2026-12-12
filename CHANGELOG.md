@@ -5,6 +5,116 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.33] - 2026-12-12
+
+### Fixed
+
+- `grep_search` now honors the documented `file_type` filter (#3488)
+
+## [0.1.32] - 2026-12-12
+
+### Fixed
+
+- `glob_search` now honors the documented `limit` parameter and reports when more files matched than were returned (#3487)
+
+## [0.1.31] - 2026-12-12
+
+### Security
+
+- `claw` now ignores `mcpServers` in project `.claw.json` and `.claw/settings.json` files. Move reviewed servers to `~/.claw/settings.json` or an untracked `.claw/settings.local.json` (#3416)
+
+### Fixed
+
+- `grep_search` now honors the documented `limit` parameter as an alias for `head_limit` (#3484)
+- `glob_search` now honors `hidden: false` to skip dotfiles and dot directories. `true` remains the default (#3485)
+
+## [0.1.30] - 2026-12-12
+
+### Fixed
+
+- `grep_search` now honors the documented `i` flag for case-insensitive searches, alongside `-i` (#3482)
+
+## [0.1.29] - 2026-12-12
+
+### Fixed
+
+- API: SSE frames now stay in order when a stream mixes LF and CRLF delimiters (#3479)
+- `read_file`: colon-prefixed selectors are now honored (#3480)
+
+## [0.1.28] - 2026-12-12
+
+### Fixed
+
+- ToolSearch: required terms now match snake_case tool names, so `+web_fetch web_search` returns only WebFetch (#3477)
+
+## [0.1.27] - 2026-12-12
+
+### Fixed
+
+- agents: TOML string values are read when written without spaces around =, with a trailing comment, as literal strings, or with escapes (#3472)
+- PDF extraction: literal strings decode \b, \f and backslash line continuations (#3473)
+- WebFetch: numeric character references such as &#039; and &#x27; in fetched HTML are decoded (#3474)
+
+## [0.1.26] - 2026-12-12
+
+### Fixed
+
+- claw-analog doctor: a bracketed IPv6 host without a port, such as http://[::1], resolves without its brackets (#3466)
+- .env: inline comments after a value are dropped, and a # inside quotes or within a word is kept (#3467)
+- MCP stdio: frame headers ended by a bare newline are accepted (#3468)
+- grep_search: glob filters that name a directory, such as src/*.rs, match paths relative to the search root (#3470, fixes #3469)
+
+## [0.1.25] - 2026-12-12
+
+### Fixed
+
+- hooks: a wildcard matcher anchors its last part to the end of the tool name, so *_read matches foo_read_read (#3461)
+- MCP: malformed percent escapes in CCR proxy URLs stay literal instead of panicking or mis-decoding (#3462)
+- PowerShell: the -Path argument is found at the right offset when the command holds characters whose lowercase form has a different length (#3464)
+
+## [0.1.24] - 2026-12-11
+
+### Fixed
+
+- WebFetch: the page title is found correctly when lowercasing changes a character's byte length (#3458)
+- stale-base check: an annotated tag as the expected base resolves to its commit (#3459)
+- git context: staged files with non-ASCII names are listed unquoted (#3460)
+
+## [0.1.23] - 2026-12-11
+
+### Fixed
+
+- WebFetch: plain http to the IPv6 loopback [::1] is no longer upgraded to https (#3453)
+- WebFetch: HTML entities are decoded once, so escaped text such as &amp;lt; stays &lt; (#3455)
+- PDF text extraction: TJ strings after an escaped open paren are no longer dropped (#3456)
+
+## [0.1.22] - 2026-12-11
+
+### Fixed
+
+- usage: cumulative token counts saturate instead of overflowing in long sessions (#3449)
+- bash validation: git global option values (git -C /repo status) are no longer taken as the subcommand, and git -c / --config-env is never treated as read-only (#3450)
+- compaction: a stray </analysis> before the analysis block no longer keeps the block in the summary (#3452)
+
+## [0.1.21] - 2026-12-11
+
+### Fixed
+
+- read_file conflicts selector: a ||||||| line after the separator is content, not a base marker (#3445)
+- grep_search: $ matches before CRLF line endings in count and multiline modes (#3446)
+- compaction: key files keep their ./ and ../ prefixes in summaries (#3447)
+
+## [0.1.20] - 2026-12-11
+
+### Changed
+
+- glob_search: * and ? no longer cross directory separators; use **/ to recurse, as in a shell or ripgrep (#3443)
+
+### Fixed
+
+- grep_search: ^ and $ anchor to each line in count and multiline modes (#3441)
+- write_file: overwriting an existing non-UTF-8 file reports kind update instead of create (#3444)
+
 ## [0.1.19] - 2026-12-11
 
 ### Fixed
