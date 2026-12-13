@@ -5,11 +5,12 @@ use crossterm::cursor::{MoveToColumn, RestorePosition, SavePosition};
 use crossterm::style::{Color, Print, ResetColor, SetForegroundColor, Stylize};
 use crossterm::terminal::{Clear, ClearType};
 use crossterm::{execute, queue};
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use syntect::util::{as_24_bit_terminal_escaped, LinesWithEndings};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorTheme {
@@ -121,8 +122,9 @@ enum ListKind {
     Ordered { next_index: u64 },
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct TableState {
+    alignments: Vec<Alignment>,
     headers: Vec<String>,
     rows: Vec<Vec<String>>,
     current_row: Vec<String>,
@@ -150,7 +152,7 @@ impl TableState {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct RenderState {
     emphasis: usize,
     strong: usize,
@@ -313,10 +315,14 @@ impl TerminalRenderer {
                 Self::ensure_newlines(output, 1);
                 Self::start_heading(state, level as u8, output);
             }
+            Event::Start(Tag::Paragraph) if state.quote > 0 && output.ends_with('\n') => {
+                self.write_quote_marker(output);
+            }
             Event::End(TagEnd::Paragraph) => output.push_str("\n\n"),
             Event::Start(Tag::BlockQuote(..)) => {
                 Self::ensure_newlines(output, 1);
-                self.start_quote(state, output);
+                state.quote += 1;
+                self.write_quote_marker(output);
             }
             Event::End(TagEnd::BlockQuote(..)) => {
                 state.quote = state.quote.saturating_sub(1);
@@ -326,8 +332,12 @@ impl TerminalRenderer {
                 state.heading_level = None;
                 output.push_str("\n\n");
             }
-            Event::End(TagEnd::Item) | Event::SoftBreak | Event::HardBreak => {
+            Event::End(TagEnd::Item) => state.append_raw(output, "\n"),
+            Event::SoftBreak | Event::HardBreak => {
                 state.append_raw(output, "\n");
+                if state.quote > 0 {
+                    self.write_quote_marker(output);
+                }
             }
             Event::Start(Tag::List(first_item)) => {
                 Self::ensure_newlines(output, 1);
@@ -415,9 +425,12 @@ impl TerminalRenderer {
                 );
                 state.append_raw(output, &rendered);
             }
-            Event::Start(Tag::Table(..)) => {
+            Event::Start(Tag::Table(alignments)) => {
                 Self::ensure_newlines(output, 1);
-                state.table = Some(TableState::default());
+                state.table = Some(TableState {
+                    alignments,
+                    ..TableState::default()
+                });
             }
             Event::End(TagEnd::Table) => {
                 if let Some(table) = state.table.take() {
@@ -469,8 +482,7 @@ impl TerminalRenderer {
         }
     }
 
-    fn start_quote(&self, state: &mut RenderState, output: &mut String) {
-        state.quote += 1;
+    fn write_quote_marker(&self, output: &mut String) {
         let _ = write!(output, "{}", "│ ".with(self.color_theme.quote));
     }
 
@@ -561,7 +573,12 @@ impl TerminalRenderer {
 
         let mut output = String::new();
         if !table.headers.is_empty() {
-            output.push_str(&self.render_table_row(&table.headers, &widths, true));
+            output.push_str(&self.render_table_row(
+                &table.headers,
+                &widths,
+                &table.alignments,
+                true,
+            ));
             output.push('\n');
             output.push_str(&separator);
             if !table.rows.is_empty() {
@@ -570,7 +587,7 @@ impl TerminalRenderer {
         }
 
         for (index, row) in table.rows.iter().enumerate() {
-            output.push_str(&self.render_table_row(row, &widths, false));
+            output.push_str(&self.render_table_row(row, &widths, &table.alignments, false));
             if index + 1 < table.rows.len() {
                 output.push('\n');
             }
@@ -579,21 +596,32 @@ impl TerminalRenderer {
         output
     }
 
-    fn render_table_row(&self, row: &[String], widths: &[usize], is_header: bool) -> String {
+    fn render_table_row(
+        &self,
+        row: &[String],
+        widths: &[usize],
+        alignments: &[Alignment],
+        is_header: bool,
+    ) -> String {
         let border = format!("{}", "│".with(self.color_theme.table_border));
         let mut line = String::new();
         line.push_str(&border);
 
         for (index, width) in widths.iter().enumerate() {
             let cell = row.get(index).map_or("", String::as_str);
-            line.push(' ');
+            let padding = width.saturating_sub(visible_width(cell));
+            let left = match alignments.get(index) {
+                Some(Alignment::Right) => padding,
+                Some(Alignment::Center) => padding / 2,
+                _ => 0,
+            };
+            line.push_str(&" ".repeat(left + 1));
             if is_header {
                 let _ = write!(line, "{}", cell.bold().with(self.color_theme.heading));
             } else {
                 line.push_str(cell);
             }
-            let padding = width.saturating_sub(visible_width(cell));
-            line.push_str(&" ".repeat(padding + 1));
+            line.push_str(&" ".repeat(padding - left + 1));
             line.push_str(&border);
         }
 
@@ -918,7 +946,12 @@ fn find_stream_safe_boundary(markdown: &str) -> Option<usize> {
         *cursor += line.len();
         Some((start, line))
     }) {
-        let line_without_newline = line.trim_end_matches('\n');
+        // A partial line can still grow into indented code or fence content.
+        let Some(content) = line.strip_suffix('\n') else {
+            break;
+        };
+        // Drop the whole line ending, so a CRLF closing fence still closes.
+        let line_without_newline = content.trim_end_matches('\r');
         if let Some(opener) = open_fence {
             if line_closes_fence(line_without_newline, opener) {
                 open_fence = None;
@@ -981,7 +1014,7 @@ fn line_closes_fence(line: &str, opener: FenceMarker) -> bool {
 }
 
 fn visible_width(input: &str) -> usize {
-    strip_ansi(input).chars().count()
+    strip_ansi(input).width()
 }
 
 fn strip_ansi(input: &str) -> String {
@@ -1008,7 +1041,9 @@ fn strip_ansi(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_ansi, MarkdownStreamState, Spinner, TerminalRenderer};
+    use super::{
+        find_stream_safe_boundary, strip_ansi, MarkdownStreamState, Spinner, TerminalRenderer,
+    };
 
     #[test]
     fn renders_markdown_with_styling_and_lists() {
@@ -1060,6 +1095,33 @@ mod tests {
     }
 
     #[test]
+    fn preserves_blockquote_marker_across_soft_and_hard_breaks() {
+        let output = TerminalRenderer::new()
+            .render_markdown("> first\n> second  \n> third\n\noutside\nplain");
+        let plain = strip_ansi(&output);
+        assert_eq!(
+            plain
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>(),
+            ["│ first", "│ second", "│ third", "outside", "plain"]
+        );
+    }
+
+    #[test]
+    fn preserves_blockquote_marker_across_paragraphs() {
+        let output = TerminalRenderer::new().render_markdown("> first\n>\n> second\n\noutside");
+        let plain = strip_ansi(&output);
+        assert_eq!(
+            plain
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>(),
+            ["│ first", "│ second", "outside"]
+        );
+    }
+
+    #[test]
     fn renders_tables_with_alignment() {
         let terminal_renderer = TerminalRenderer::new();
         let markdown_output = terminal_renderer
@@ -1072,6 +1134,46 @@ mod tests {
         assert_eq!(lines[2], "│ alpha │ 1     │");
         assert_eq!(lines[3], "│ beta  │ 22    │");
         assert!(markdown_output.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn honors_markdown_column_alignment_in_headers_and_rows() {
+        let output = TerminalRenderer::new().render_markdown(
+            "| A | B | C |\n| :--- | :---: | ---: |\n| word | wide | 東京 |\n| x | **字** | 7 |",
+        );
+        assert_eq!(
+            strip_ansi(&output).trim(),
+            "│ A    │  B   │    C │\n│──────┼──────┼──────│\n│ word │ wide │ 東京 │\n│ x    │  字  │    7 │"
+        );
+    }
+
+    #[test]
+    fn aligns_styled_table_cells_by_terminal_width() {
+        let output = TerminalRenderer::new()
+            .render_markdown("| X | Y |\n| --- | --- |\n| **東京** | é |\n| abc | z |");
+        assert_eq!(
+            strip_ansi(&output).trim(),
+            "│ X    │ Y │\n│──────┼───│\n│ 東京 │ é │\n│ abc  │ z │"
+        );
+    }
+
+    #[test]
+    fn stream_boundary_waits_for_a_complete_closing_fence_line() {
+        assert_eq!(find_stream_safe_boundary("~~~text\n~~~"), None);
+        assert_eq!(find_stream_safe_boundary("~~~text\n~~~more\n\n"), None);
+    }
+
+    #[test]
+    fn streaming_preserves_indentation_split_from_code() {
+        let renderer = TerminalRenderer::new();
+        let mut state = MarkdownStreamState::default();
+        let intro = state.push(&renderer, "Intro\n\n    ").expect("intro");
+        assert_eq!(state.push(&renderer, "example"), None);
+        let code = state.flush(&renderer).expect("code");
+        assert_eq!(
+            strip_ansi(&(intro + &code)),
+            strip_ansi(&renderer.render_markdown("Intro\n\n    example"))
+        );
     }
 
     #[test]
@@ -1347,5 +1449,12 @@ mod tests {
                 split_pos
             );
         }
+    }
+
+    #[test]
+    fn stream_boundary_closes_a_crlf_fence() {
+        let markdown = "~~~rust\r\nfn main() {}\r\n~~~\r\nmore";
+        let after_close = markdown.find("more").expect("tail");
+        assert_eq!(find_stream_safe_boundary(markdown), Some(after_close));
     }
 }

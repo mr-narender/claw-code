@@ -294,6 +294,7 @@ const CLI_OPTION_SUGGESTIONS: &[&str] = &[
     "-h",
     "--version",
     "-V",
+    "-v",
     "--model",
     "--output-format",
     "--permission-mode",
@@ -443,6 +444,10 @@ fn classify_error_kind(message: &str) -> &'static str {
         "unknown_slash_command"
     } else if message.starts_with("command_not_found:") {
         "command_not_found"
+    } else if message.starts_with("invalid_output_format:") {
+        "invalid_output_format"
+    } else if message.starts_with("unrecognized argument `") {
+        "cli_parse"
     } else if message.contains("missing Anthropic credentials") {
         "missing_credentials"
     } else if message.contains("Manifest source files are missing")
@@ -480,8 +485,6 @@ fn classify_error_kind(message: &str) -> &'static str {
         "invalid_cwd"
     } else if message.starts_with("invalid_output_path:") {
         "invalid_output_path"
-    } else if message.starts_with("invalid_output_format:") {
-        "invalid_output_format"
     } else if message.starts_with("invalid_tool_name:") {
         "invalid_tool_name"
     } else if message.contains("unrecognized argument") || message.contains("unknown option") {
@@ -587,6 +590,14 @@ fn classify_error_kind(message: &str) -> &'static str {
 /// runbook prose from being stuffed into the `error` field that downstream
 /// parsers expect to be the short reason alone.
 fn split_error_hint(message: &str) -> (String, Option<String>) {
+    // #3319: line breaks inside a rejected format belong to the value, not the hint.
+    if let Some(value) = invalid_output_format_value(message) {
+        let display = value.replace('\r', "\\r").replace('\n', "\\n");
+        return (
+            format!("{INVALID_FORMAT_PREFIX}{display}"),
+            Some(INVALID_FORMAT_HINT.to_owned()),
+        );
+    }
     match message.split_once('\n') {
         Some((short, hint)) => (short.to_string(), Some(hint.trim().to_string())),
         None => (message.to_string(), None),
@@ -629,13 +640,17 @@ fn invalid_tool_name_details(message: &str) -> (Option<String>, Vec<String>, Val
     (tool_name, available, Value::Object(aliases))
 }
 
-fn invalid_output_format_value(message: &str) -> Option<String> {
+const INVALID_FORMAT_PREFIX: &str =
+    "invalid_output_format: unsupported value for --output-format: ";
+const INVALID_FORMAT_HINT: &str =
+    "Expected: text, json\nHint: Use --output-format text or --output-format json.";
+
+fn invalid_output_format_value(message: &str) -> Option<&str> {
     message
-        .strip_prefix("invalid_output_format: unsupported value for --output-format:")
-        .and_then(|rest| rest.lines().next())
-        .map(str::trim)
+        .strip_prefix(INVALID_FORMAT_PREFIX)?
+        .strip_suffix(INVALID_FORMAT_HINT)?
+        .strip_suffix('\n')
         .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 /// #781: derive a stable fallback hint from a classified error kind when the error
@@ -720,13 +735,19 @@ impl InvalidCwdError {
     }
 }
 
+// split_error_hint treats the first newline as the start of the runbook.
+// Escape line breaks only for display; JSON's path field keeps the original.
+fn diagnostic_path(path: &str) -> String {
+    path.replace('\r', "\\r").replace('\n', "\\n")
+}
+
 impl std::fmt::Display for InvalidCwdError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "invalid_cwd: {}: `{}`\nUsage: --cwd <path>, -C <path>, or --directory <path>",
             self.reason.as_str(),
-            self.path
+            diagnostic_path(&self.path)
         )
     }
 }
@@ -773,7 +794,7 @@ impl std::fmt::Display for InvalidOutputPathError {
             f,
             "invalid_output_path: {}: `{}`\nUsage: claw export [PATH] [--session SESSION] [--output PATH]",
             self.reason.as_str(),
-            self.path
+            diagnostic_path(&self.path)
         )
     }
 }
@@ -875,6 +896,7 @@ fn global_flag_without_value(flag: &str) -> bool {
             | "-h"
             | "--version"
             | "-V"
+            | "-v"
             | "--dangerously-skip-permissions"
             | "--skip-permissions"
             | "--compact"
@@ -1464,7 +1486,10 @@ fn apply_output_format_flag(
             .raw
             .clone()
             .unwrap_or_else(|| selection.format.as_str().to_string());
-        eprintln!("warning: --output-format specified multiple times; using last value '{value}'");
+        eprintln!(
+            "warning: --output-format specified multiple times; using last value '{}'",
+            value.trim()
+        );
         selection.overridden.push(previous);
     }
     selection.format = parsed;
@@ -1479,7 +1504,7 @@ impl CliOutputFormat {
             value if value.eq_ignore_ascii_case("text") => Ok(Self::Text),
             value if value.eq_ignore_ascii_case("json") => Ok(Self::Json),
             other => Err(format!(
-                "invalid_output_format: unsupported value for --output-format: {other}\nExpected: text, json\nHint: Use --output-format text or --output-format json."
+                "{INVALID_FORMAT_PREFIX}{other}\n{INVALID_FORMAT_HINT}"
             )),
         }
     }
@@ -1542,7 +1567,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 wants_help = true;
                 index += 1;
             }
-            "--version" | "-V" => {
+            "--version" | "-V" | "-v" => {
                 wants_version = true;
                 index += 1;
             }
@@ -2398,9 +2423,11 @@ fn parse_single_word_command_alias(
             return Some(Ok(CliAction::Help { output_format }));
         }
         // Unrecognized suffix like "--json"
+        // #3319: only the usage hint may introduce a diagnostic line break.
+        let argument = rest[1].replace('\r', "\\r").replace('\n', "\\n");
         let mut msg = format!(
             "unrecognized argument `{}` for subcommand `{}`",
-            rest[1], verb
+            argument, verb
         );
         // #152: common mistake — users type `--json` expecting JSON output.
         // Hint at the correct flag so they don't have to re-read --help.
@@ -3082,6 +3109,7 @@ fn parse_permission_mode_arg(value: &str) -> Result<PermissionMode, String> {
 
 fn permission_mode_from_label(mode: &str) -> PermissionMode {
     match mode {
+        "default" => PermissionMode::Default,
         "read-only" => PermissionMode::ReadOnly,
         "workspace-write" => PermissionMode::WorkspaceWrite,
         "danger-full-access" => PermissionMode::DangerFullAccess,
@@ -3091,6 +3119,7 @@ fn permission_mode_from_label(mode: &str) -> PermissionMode {
 
 fn permission_mode_from_resolved(mode: ResolvedPermissionMode) -> PermissionMode {
     match mode {
+        ResolvedPermissionMode::Default => PermissionMode::Default,
         ResolvedPermissionMode::ReadOnly => PermissionMode::ReadOnly,
         ResolvedPermissionMode::WorkspaceWrite => PermissionMode::WorkspaceWrite,
         ResolvedPermissionMode::DangerFullAccess => PermissionMode::DangerFullAccess,
@@ -6250,6 +6279,11 @@ fn format_model_switch_report(previous: &str, next: &str, message_count: usize) 
 
 fn format_permissions_report(mode: &str) -> String {
     let modes = [
+        (
+            "default",
+            "Read/search plus explicit grants",
+            mode == "default",
+        ),
         ("read-only", "Read/search tools only", mode == "read-only"),
         (
             "workspace-write",
@@ -6375,7 +6409,21 @@ fn parse_git_status_branch(status: Option<&str>) -> Option<String> {
     if line.starts_with("HEAD") {
         return Some("detached HEAD".to_string());
     }
-    let branch = line.split(['.', ' ']).next().unwrap_or_default().trim();
+    // A fresh repository reports "## No commits yet on <branch>" (older git:
+    // "## Initial commit on <branch>").
+    let line = line
+        .strip_prefix("No commits yet on ")
+        .or_else(|| line.strip_prefix("Initial commit on "))
+        .unwrap_or(line);
+    // The branch ends at "..." before the upstream, or at the space before a
+    // "[ahead N]" note. A single "." is part of the name, as in "release/v1.2".
+    let branch = line
+        .split_once("...")
+        .map_or(line, |(branch, _)| branch)
+        .split(' ')
+        .next()
+        .unwrap_or_default()
+        .trim();
     if branch.is_empty() {
         None
     } else {
@@ -10610,7 +10658,7 @@ fn render_help_topic(topic: LocalHelpTopic) -> String {
             .to_string(),
         LocalHelpTopic::Version => "Version
   Usage            claw version [--output-format <format>]
-  Aliases          claw --version · claw -V
+  Aliases          claw --version · claw -V · claw -v
   Purpose          print the claw CLI version and build metadata
   Formats          text (default), json
   Related          claw doctor (full build/auth/config diagnostic)"
@@ -11560,7 +11608,8 @@ fn init_json_value(report: &crate::init::InitReport, message: &str) -> serde_jso
 
 fn normalize_permission_mode(mode: &str) -> Option<&'static str> {
     match mode.trim() {
-        "default" | "plan" | "read-only" => Some("read-only"),
+        "default" => Some("default"),
+        "plan" | "read-only" => Some("read-only"),
         "acceptEdits" | "auto" | "workspace-write" => Some("workspace-write"),
         "dontAsk" | "bypassPermissions" | "dangerFullAccess" | "danger-full-access" => {
             Some("danger-full-access")
@@ -14045,11 +14094,13 @@ fn format_tool_call_start(name: &str, input: &str) -> String {
             let path = extract_tool_path(&parsed);
             let old_value = parsed
                 .get("old_string")
+                .or_else(|| parsed.get("old_text"))
                 .or_else(|| parsed.get("oldString"))
                 .and_then(|value| value.as_str())
                 .unwrap_or_default();
             let new_value = parsed
                 .get("new_string")
+                .or_else(|| parsed.get("new_text"))
                 .or_else(|| parsed.get("newString"))
                 .and_then(|value| value.as_str())
                 .unwrap_or_default();
@@ -14070,7 +14121,8 @@ fn format_tool_call_start(name: &str, input: &str) -> String {
         _ => summarize_tool_payload(input),
     };
 
-    let border = "─".repeat(name.len() + 8);
+    // Match the title's "─ " and " ─" inside the corners.
+    let border = "─".repeat(unicode_width::UnicodeWidthStr::width(name) + 4);
     format!(
         "\x1b[38;5;245m╭─ \x1b[1;36m{name}\x1b[0;38;5;245m ─╮\x1b[0m\n\x1b[38;5;245m│\x1b[0m {detail}\n\x1b[38;5;245m╰{border}╯\x1b[0m"
     )
@@ -14960,7 +15012,7 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "                              Examples: read, glob, web_fetch, WebFetch; status JSON exposes aliases")?;
     writeln!(
         out,
-        "  --version, -V              Print version and build information locally"
+        "  --version, -V, -v          Print version and build information locally"
     )?;
     writeln!(out)?;
     writeln!(out, "Interactive slash commands:")?;
@@ -15482,7 +15534,7 @@ mod tests {
     }
 
     #[test]
-    fn default_permission_mode_uses_project_config_when_env_is_unset() {
+    fn default_permission_mode_uses_local_config_when_env_is_unset() {
         let _guard = env_lock();
         let root = temp_dir();
         let cwd = root.join("project");
@@ -15490,10 +15542,10 @@ mod tests {
         std::fs::create_dir_all(cwd.join(".claw")).expect("project config dir should exist");
         std::fs::create_dir_all(&config_home).expect("config home should exist");
         std::fs::write(
-            cwd.join(".claw").join("settings.json"),
-            r#"{"permissionMode":"acceptEdits"}"#,
+            cwd.join(".claw").join("settings.local.json"),
+            r#"{"permissions":{"defaultMode":"read-only"}}"#,
         )
-        .expect("project config should write");
+        .expect("local config should write");
 
         let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
         let original_permission_mode = std::env::var("RUSTY_CLAUDE_PERMISSION_MODE").ok();
@@ -15512,11 +15564,11 @@ mod tests {
         }
         std::fs::remove_dir_all(root).expect("temp config root should clean up");
 
-        assert_eq!(resolved, PermissionMode::WorkspaceWrite);
+        assert_eq!(resolved, PermissionMode::ReadOnly);
     }
 
     #[test]
-    fn env_permission_mode_overrides_project_config_default() {
+    fn env_permission_mode_overrides_local_config_default() {
         let _guard = env_lock();
         let root = temp_dir();
         let cwd = root.join("project");
@@ -15524,10 +15576,10 @@ mod tests {
         std::fs::create_dir_all(cwd.join(".claw")).expect("project config dir should exist");
         std::fs::create_dir_all(&config_home).expect("config home should exist");
         std::fs::write(
-            cwd.join(".claw").join("settings.json"),
-            r#"{"permissionMode":"acceptEdits"}"#,
+            cwd.join(".claw").join("settings.local.json"),
+            r#"{"permissions":{"defaultMode":"danger-full-access"}}"#,
         )
-        .expect("project config should write");
+        .expect("local config should write");
 
         let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
         let original_permission_mode = std::env::var("RUSTY_CLAUDE_PERMISSION_MODE").ok();
@@ -15914,18 +15966,15 @@ mod tests {
 
     #[test]
     fn parses_version_flags_without_initializing_prompt_mode() {
-        assert_eq!(
-            parse_args(&["--version".to_string()]).expect("args should parse"),
-            CliAction::Version {
-                output_format: CliOutputFormat::Text,
-            }
-        );
-        assert_eq!(
-            parse_args(&["-V".to_string()]).expect("args should parse"),
-            CliAction::Version {
-                output_format: CliOutputFormat::Text,
-            }
-        );
+        for flag in ["--version", "-V", "-v"] {
+            assert_eq!(
+                parse_args(&[flag.to_string()]).expect("args should parse"),
+                CliAction::Version {
+                    output_format: CliOutputFormat::Text,
+                },
+                "{flag}"
+            );
+        }
     }
 
     #[test]
@@ -18081,6 +18130,40 @@ mod tests {
     }
 
     #[test]
+    fn permission_mode_default_preserves_grants_but_plan_and_read_only_do_not() {
+        let root = temp_dir();
+        let project = root.join("project");
+        let home = root.join("home");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let loader = runtime::ConfigLoader::new(&project, &home);
+        for (label, expected) in [
+            ("default", PermissionMode::Default),
+            ("plan", PermissionMode::ReadOnly),
+            ("read-only", PermissionMode::ReadOnly),
+        ] {
+            let settings = serde_json::json!({
+                "permissions": {"defaultMode": label, "allow": ["bash(git:*)"]}
+            });
+            std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+            let config = loader.load().unwrap();
+            let mode = super::permission_mode_from_resolved(config.permission_mode().unwrap());
+            assert_eq!(mode, expected);
+            assert_eq!(super::parse_permission_mode_arg(label).unwrap(), expected);
+            let policy =
+                permission_policy(mode, config.feature_config(), &registry_with_plugin_tool())
+                    .unwrap();
+            assert_eq!(
+                policy.authorize("bash", r#"{"command":"git status"}"#, None)
+                    == runtime::PermissionOutcome::Allow,
+                label == "default",
+                "{label}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn permission_policy_uses_plugin_tool_permissions() {
         let feature_config = runtime::RuntimeFeatureConfig::default();
         let policy = permission_policy(
@@ -18960,6 +19043,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_branch_names_with_dots_from_status_snapshot() {
+        assert_eq!(
+            parse_git_status_branch(Some("## release/v1.2...origin/release/v1.2 [ahead 1]")),
+            Some("release/v1.2".to_string())
+        );
+        assert_eq!(
+            parse_git_status_branch(Some("## fix/v0.1.43")),
+            Some("fix/v0.1.43".to_string())
+        );
+        assert_eq!(
+            parse_git_status_branch(Some("## main...origin/main")),
+            Some("main".to_string())
+        );
+        assert_eq!(
+            parse_git_status_branch(Some("## No commits yet on feature/v2.0")),
+            Some("feature/v2.0".to_string())
+        );
+    }
+
+    #[test]
     fn parses_detached_head_from_status_snapshot() {
         let _guard = env_lock();
         assert_eq!(
@@ -19795,6 +19898,29 @@ UU conflicted.rs",
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].text, "hello");
         assert_eq!(entries[1].text, "world");
+    }
+
+    #[test]
+    fn edit_file_preview_renders_documented_text_fields() {
+        let preview = format_tool_call_start(
+            "edit_file",
+            r#"{"path":"demo.txt","old_text":"before","new_text":"after"}"#,
+        );
+        assert!(preview.contains("- before"));
+        assert!(preview.contains("+ after"));
+    }
+
+    #[test]
+    fn tool_call_footer_matches_title_columns() {
+        for (name, footer) in [
+            ("bash", "╰────────╯"),
+            ("検索", "╰────────╯"),
+            ("é", "╰─────╯"),
+        ] {
+            let start = format_tool_call_start(name, "{}");
+            let bottom = start.lines().last().unwrap();
+            assert!(bottom.contains(footer), "{name}: {bottom:?}");
+        }
     }
 
     #[test]

@@ -156,6 +156,12 @@ pub struct TextFilePayload {
     pub start_line: usize,
     #[serde(rename = "totalLines")]
     pub total_lines: usize,
+    /// Source bytes before line selection or summary truncation.
+    #[serde(rename = "totalBytes")]
+    pub total_bytes: usize,
+    /// Summary budget that shortened the requested page, not explicit pagination.
+    #[serde(rename = "truncatedBy")]
+    pub truncated_by: Option<String>,
 }
 
 /// Output envelope for the `read_file` tool.
@@ -201,7 +207,17 @@ pub struct WriteFileOutput {
 
 /// Output envelope for targeted string-replacement edits.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EditFileMetadata {
+    pub path: String,
+    pub edit_count: usize,
+    pub before_size: usize,
+    pub after_size: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EditFileOutput {
+    pub file: EditFileMetadata,
     #[serde(rename = "filePath")]
     pub file_path: String,
     #[serde(rename = "oldString")]
@@ -231,11 +247,22 @@ pub struct GlobSearchOutput {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GrepTruncation {
+    #[default]
+    Head,
+    Tail,
+    Both,
+}
+
 /// Parameters accepted by the grep-style search tool.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GrepSearchInput {
     pub pattern: String,
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
     pub glob: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub glob_exclude: Vec<String>,
@@ -256,6 +283,8 @@ pub struct GrepSearchInput {
     pub file_type: Option<String>,
     #[serde(alias = "limit")]
     pub head_limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation: Option<GrepTruncation>,
     pub offset: Option<usize>,
     pub multiline: Option<bool>,
 }
@@ -321,6 +350,24 @@ pub fn read_file_with_selector(
     }
 
     let content = fs::read_to_string(&absolute_path)?;
+    let total_bytes = content.len();
+    // Splitting and rejoining would normalize CRLF and drop the final newline.
+    if selector == Some("raw") {
+        let total_lines = content.lines().count();
+        return Ok(ReadFileOutput {
+            kind: String::from("text"),
+            file: TextFilePayload {
+                file_path: absolute_path.to_string_lossy().into_owned(),
+                content,
+                num_lines: total_lines,
+                start_line: 1,
+                total_lines,
+                total_bytes,
+                truncated_by: None,
+            },
+            truncation_footer: None,
+        });
+    }
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
 
@@ -347,30 +394,26 @@ pub fn read_file_with_selector(
                 num_lines,
                 start_line: 1,
                 total_lines,
+                total_bytes,
+                truncated_by: None,
             },
             truncation_footer: None,
         });
     }
 
     // Determine which lines to select
-    let (start_index, end_index, truncation_footer) = if let Some(sel) = selector {
+    let (start_index, num_lines, selected) = if let Some(sel) = selector {
         // Parse and apply selector
         let parsed = line_range_selector::parse_selector(sel)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        apply_line_selector(&lines, parsed, path)
+        apply_line_selector(&lines, parsed)
     } else {
         // Use offset/limit for backward compatibility
         let start = offset.unwrap_or(0).min(lines.len());
         let end = limit.map_or(lines.len(), |lim| {
             start.saturating_add(lim).min(lines.len())
         });
-        (start, end, None)
-    };
-
-    let selected = if start_index < end_index {
-        lines[start_index..end_index].join("\n")
-    } else {
-        String::new()
+        (start, end - start, lines[start..end].join("\n"))
     };
 
     Ok(ReadFileOutput {
@@ -378,11 +421,13 @@ pub fn read_file_with_selector(
         file: TextFilePayload {
             file_path: absolute_path.to_string_lossy().into_owned(),
             content: selected,
-            num_lines: end_index.saturating_sub(start_index),
+            num_lines,
             start_line: start_index.saturating_add(1),
             total_lines,
+            total_bytes,
+            truncated_by: None,
         },
-        truncation_footer,
+        truncation_footer: None,
     })
 }
 
@@ -581,64 +626,33 @@ fn format_conflict_summary(conflicts: &[ConflictBlock], display_path: &str) -> S
     output.join("\n")
 }
 
-/// Apply a parsed line selector to file lines and return the selected range.
-///
-/// Returns (start_index, end_index, truncation_footer).
-fn apply_line_selector(
-    lines: &[&str],
-    selector: LineRangeSelector,
-    _file_path: &str,
-) -> (usize, usize, Option<String>) {
-    match selector {
-        LineRangeSelector::Raw => {
-            // Return entire file without truncation footer for raw mode
-            (0, lines.len(), None)
+/// Returns the first source index, selected line count, and content.
+fn apply_line_selector(lines: &[&str], selector: LineRangeSelector) -> (usize, usize, String) {
+    let LineRangeSelector::Lines(ranges) = selector else {
+        return (0, lines.len(), lines.join("\n"));
+    };
+    // The parser sorts and merges ranges. A one-based inclusive end is
+    // already the exclusive slice bound, even for a saturated line count.
+    let mut content = String::new();
+    let mut first = 0;
+    let mut count = 0;
+    for range in ranges {
+        let start = range.start_line - 1;
+        if start >= lines.len() {
+            break;
         }
-        LineRangeSelector::Conflicts => {
-            // Conflicts are handled specially in read_file_with_selector, so this shouldn't be reached
-            (0, lines.len(), None)
+        if count == 0 {
+            first = start;
         }
-        LineRangeSelector::Lines(ranges) => {
-            // Collect all lines specified by ranges
-            let mut selected_indices = std::collections::BTreeSet::new();
-            for range in ranges {
-                let (start_zero, end_zero) = range.zero_indexed();
-                // Ranges that start past the last line select nothing. An
-                // empty file has no last line, so clamping the end to
-                // `len - 1` would otherwise select a nonexistent line 1.
-                if start_zero >= lines.len() {
-                    continue;
-                }
-                for i in start_zero..=end_zero.min(lines.len() - 1) {
-                    selected_indices.insert(i);
-                }
+        for line in &lines[start..range.end_line.min(lines.len())] {
+            if count > 0 {
+                content.push('\n');
             }
-
-            if selected_indices.is_empty() {
-                return (0, 0, None);
-            }
-
-            // Find contiguous blocks and return the first one (or could merge all)
-            let indices: Vec<usize> = selected_indices.iter().copied().collect();
-            let first = indices[0];
-            let last = indices[indices.len() - 1];
-
-            // Check if it's a contiguous range
-            let is_contiguous = (last - first + 1) == indices.len();
-
-            if is_contiguous {
-                (first, last + 1, None)
-            } else {
-                // Return all selected indices as one continuous block from first to last
-                // In the future, this could be improved to show multiple blocks
-                (first, last + 1, None)
-            }
-        }
-        LineRangeSelector::None => {
-            // No selector, return entire file
-            (0, lines.len(), None)
+            content.push_str(line);
+            count += 1;
         }
     }
+    (first, count, content)
 }
 
 /// Replaces a file's contents and returns patch metadata.
@@ -709,26 +723,40 @@ pub fn edit_file(
             "old_string must not be empty; use write_file to create or overwrite a file",
         ));
     }
-    if !original_file.contains(&target) {
+    let mut updated = String::with_capacity(original_file.len());
+    let mut edit_count = 0;
+    let mut cursor = 0;
+    for (start, matched) in original_file.match_indices(&target) {
+        updated.push_str(&original_file[cursor..start]);
+        updated.push_str(&replacement);
+        cursor = start + matched.len();
+        edit_count += 1;
+        if !replace_all {
+            break;
+        }
+    }
+    if edit_count == 0 {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "old_string not found in file",
         ));
     }
 
-    let updated = if replace_all {
-        original_file.replace(&target, &replacement)
-    } else {
-        original_file.replacen(&target, &replacement, 1)
-    };
+    updated.push_str(&original_file[cursor..]);
     fs::write(&absolute_path, &updated)?;
 
     Ok(EditFileOutput {
+        file: EditFileMetadata {
+            path: path.to_owned(),
+            edit_count,
+            before_size: original_file.len(),
+            after_size: updated.len(),
+        },
         file_path: absolute_path.to_string_lossy().into_owned(),
         old_string: old_string.to_owned(),
         new_string: new_string.to_owned(),
-        original_file: original_file.clone(),
         structured_patch: make_patch(&original_file, &updated),
+        original_file,
         user_modified: false,
         replace_all,
         git_diff: None,
@@ -747,7 +775,7 @@ fn to_crlf(text: &str) -> String {
 
 /// Expands a glob pattern and returns matching filenames.
 pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
-    glob_search_impl(pattern, path, None, true, None)
+    glob_search_impl([pattern], path, None, true, None)
 }
 
 /// `*` and `?` stay inside one path component, as in a shell or ripgrep, so
@@ -758,8 +786,8 @@ const GLOB_MATCH_OPTIONS: MatchOptions = MatchOptions {
     require_literal_leading_dot: false,
 };
 
-fn glob_search_impl(
-    pattern: &str,
+fn glob_search_impl<'a>(
+    patterns: impl IntoIterator<Item = &'a str>,
     path: Option<&str>,
     workspace_root: Option<&Path>,
     include_hidden: bool,
@@ -774,35 +802,13 @@ fn glob_search_impl(
     if let Some(root) = canonical_root.as_deref() {
         validate_workspace_boundary(&base_dir, root)?;
     }
-    // The `glob` crate does not support brace expansion ({a,b,c}).
-    // Expand braces into multiple patterns so patterns like
-    // `Assets/**/*.{cs,uxml,uss}` work correctly. A relative pattern is
-    // expanded before it is joined to `base_dir`, and `base_dir` is escaped,
-    // so a directory named like `app/[id]` or `{a,b}` is matched literally.
-    let expanded: Vec<(String, PathBuf)> = if Path::new(pattern).is_absolute() {
-        expand_braces(&glob_pattern_string(Path::new(pattern)))
-            .into_iter()
-            .map(|pat| {
-                let walk_root = derive_glob_walk_root(&pat);
-                (pat, walk_root)
-            })
-            .collect()
-    } else {
-        let glob_base = glob_pattern_string(&base_dir);
-        let escaped_base = Pattern::escape(&glob_base);
-        expand_braces(pattern)
-            .into_iter()
-            .map(|alt| {
-                let pat = glob_pattern_string(&Path::new(&escaped_base).join(&alt));
-                (pat, Path::new(&glob_base).join(literal_glob_prefix(&alt)))
-            })
-            .collect()
-    };
-
+    let expanded = patterns
+        .into_iter()
+        .flat_map(|pattern| expand_glob_roots(pattern, &base_dir));
     let mut seen = HashSet::new();
     let mut matches = Vec::new();
-    for (pat, walk_root) in &expanded {
-        let compiled = Pattern::new(pat)
+    for (pat, walk_root) in expanded {
+        let compiled = Pattern::new(&pat)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
         if let Some(root) = canonical_root.as_deref() {
             let canonical_walk_root = walk_root
@@ -855,6 +861,33 @@ fn glob_search_impl(
     })
 }
 
+fn expand_glob_roots(pattern: &str, base_dir: &Path) -> Vec<(String, PathBuf)> {
+    // The `glob` crate does not support brace expansion ({a,b,c}).
+    // Expand braces into multiple patterns so patterns like
+    // `Assets/**/*.{cs,uxml,uss}` work correctly. A relative pattern is
+    // expanded before it is joined to `base_dir`, and `base_dir` is escaped,
+    // so a directory named like `app/[id]` or `{a,b}` is matched literally.
+    if Path::new(pattern).is_absolute() {
+        expand_braces(&glob_pattern_string(Path::new(pattern)))
+            .into_iter()
+            .map(|pat| {
+                let walk_root = derive_glob_walk_root(&pat);
+                (pat, walk_root)
+            })
+            .collect()
+    } else {
+        let glob_base = glob_pattern_string(base_dir);
+        let escaped_base = Pattern::escape(&glob_base);
+        expand_braces(pattern)
+            .into_iter()
+            .map(|alt| {
+                let pat = glob_pattern_string(&Path::new(&escaped_base).join(&alt));
+                (pat, Path::new(&glob_base).join(literal_glob_prefix(&alt)))
+            })
+            .collect()
+    }
+}
+
 /// Runs a regex search over workspace files with optional context lines.
 pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
     grep_search_impl(input, None)
@@ -864,15 +897,29 @@ fn grep_search_impl(
     input: &GrepSearchInput,
     workspace_root: Option<&Path>,
 ) -> io::Result<GrepSearchOutput> {
-    let base_path = input
-        .path
-        .as_deref()
-        .map(normalize_path)
-        .transpose()?
-        .unwrap_or(std::env::current_dir()?);
+    let base_paths = match (&input.path, &input.paths) {
+        (None, None) => vec![std::env::current_dir()?],
+        (Some(path), None) => vec![normalize_path(path)?],
+        (None, Some(paths))
+            if !paths.is_empty() && paths.iter().all(|path| !path.trim().is_empty()) =>
+        {
+            paths
+                .iter()
+                .map(|path| normalize_path(path))
+                .collect::<io::Result<Vec<_>>>()?
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "grep_search accepts either path or a nonempty paths array of nonblank names",
+            ))
+        }
+    };
     let canonical_root = workspace_root.map(canonicalize_workspace_root);
     if let Some(root) = canonical_root.as_deref() {
-        validate_workspace_boundary(&base_path, root)?;
+        for base_path in &base_paths {
+            validate_workspace_boundary(base_path, root)?;
+        }
     }
 
     let regex = RegexBuilder::new(&input.pattern)
@@ -911,21 +958,28 @@ fn grep_search_impl(
     let mut content_lines = Vec::new();
     let mut total_matches = 0usize;
 
-    for file_path in collect_search_files(&base_path)? {
-        if let Some(root) = canonical_root.as_deref() {
-            let canonical_file = file_path.canonicalize()?;
-            validate_workspace_boundary(&canonical_file, root)?;
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for base_path in &base_paths {
+        for file_path in collect_search_files(base_path)? {
+            // Filters are root-relative: a later root may include a previously excluded file.
+            if matches_optional_filters(
+                &file_path,
+                base_path,
+                glob_filter.as_ref(),
+                &exclusions,
+                file_type,
+            ) && (base_paths.len() == 1 || seen.insert(file_path.clone()))
+            {
+                files.push(file_path);
+            }
         }
-        if !matches_optional_filters(
-            &file_path,
-            &base_path,
-            glob_filter.as_ref(),
-            &exclusions,
-            file_type,
-        ) {
-            continue;
-        }
+    }
 
+    for file_path in files {
+        if let Some(root) = canonical_root.as_deref() {
+            validate_workspace_boundary(&file_path.canonicalize()?, root)?;
+        }
         let Ok(file_contents) = fs::read_to_string(&file_path) else {
             continue;
         };
@@ -1003,15 +1057,13 @@ fn grep_search_impl(
         }
     }
 
-    let (filenames, applied_limit, applied_offset) =
-        apply_limit(filenames, input.head_limit, input.offset);
+    let (filenames, applied_limit, applied_offset) = apply_limit(filenames, input);
     if output_mode == "content" {
         return Ok(build_grep_content_output(
             output_mode,
             filenames,
             content_lines,
-            input.head_limit,
-            input.offset,
+            input,
         ));
     }
 
@@ -1031,10 +1083,9 @@ fn build_grep_content_output(
     output_mode: String,
     filenames: Vec<String>,
     content_lines: Vec<String>,
-    head_limit: Option<usize>,
-    offset: Option<usize>,
+    input: &GrepSearchInput,
 ) -> GrepSearchOutput {
-    let (lines, limit, offset) = apply_limit(content_lines, head_limit, offset);
+    let (lines, limit, offset) = apply_limit(content_lines, input);
     GrepSearchOutput {
         mode: Some(output_mode),
         num_files: filenames.len(),
@@ -1191,18 +1242,25 @@ fn matches_optional_filters(
 
 fn apply_limit<T>(
     items: Vec<T>,
-    limit: Option<usize>,
-    offset: Option<usize>,
+    input: &GrepSearchInput,
 ) -> (Vec<T>, Option<usize>, Option<usize>) {
-    let offset_value = offset.unwrap_or(0);
+    let offset_value = input.offset.unwrap_or(0);
     let mut items = items.into_iter().skip(offset_value).collect::<Vec<_>>();
-    let explicit_limit = limit.unwrap_or(250);
+    let explicit_limit = input.head_limit.unwrap_or(250);
     if explicit_limit == 0 {
         return (items, None, (offset_value > 0).then_some(offset_value));
     }
 
     let truncated = items.len() > explicit_limit;
-    items.truncate(explicit_limit);
+    if truncated {
+        let keep_front = match input.truncation.unwrap_or_default() {
+            GrepTruncation::Head => explicit_limit,
+            GrepTruncation::Tail => 0,
+            GrepTruncation::Both => explicit_limit.div_ceil(2),
+        };
+        let omitted = items.len() - explicit_limit;
+        items.drain(keep_front..keep_front + omitted);
+    }
     (
         items,
         truncated.then_some(explicit_limit),
@@ -1314,16 +1372,21 @@ pub fn edit_file_in_workspace(
     edit_file(path, old_string, new_string, replace_all)
 }
 
-/// Expand a glob pattern with workspace boundary enforcement.
-#[allow(dead_code)]
+/// Expand glob patterns with workspace boundary enforcement and a shared result limit.
 pub fn glob_search_in_workspace(
-    pattern: &str,
+    patterns: &[String],
     path: Option<&str>,
     workspace_root: &Path,
     include_hidden: bool,
     limit: Option<std::num::NonZeroUsize>,
 ) -> io::Result<GlobSearchOutput> {
-    glob_search_impl(pattern, path, Some(workspace_root), include_hidden, limit)
+    glob_search_impl(
+        patterns.iter().map(String::as_str),
+        path,
+        Some(workspace_root),
+        include_hidden,
+        limit,
+    )
 }
 
 /// Search file contents with workspace boundary enforcement.
@@ -1448,6 +1511,27 @@ mod tests {
         let output = edit_file(path.to_string_lossy().as_ref(), "alpha", "omega", true)
             .expect("edit should succeed");
         assert!(output.replace_all);
+    }
+
+    #[test]
+    fn edit_file_reports_applied_matches_and_utf8_byte_sizes() {
+        let path = temp_path("edit-metadata.txt");
+        let original = "é\r\né\r\n";
+        for (all, count, expected) in [(false, 1, "x\r\né\r\n"), (true, 2, "x\r\nx\r\n")] {
+            std::fs::write(&path, original).unwrap();
+            let output = edit_file(path.to_str().unwrap(), "é\n", "x\n", all).unwrap();
+            let json = serde_json::to_value(output).unwrap();
+            assert_eq!(
+                json["file"],
+                serde_json::json!({
+                    "path": path,
+                    "editCount": count,
+                    "beforeSize": original.len(),
+                    "afterSize": expected.len()
+                })
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -1820,6 +1904,7 @@ mod tests {
         assert_eq!(globbed.num_files, 1);
 
         let grep_output = grep_search(&GrepSearchInput {
+            paths: None,
             pattern: String::from("hello"),
             path: Some(dir.to_string_lossy().into_owned()),
             glob: Some(String::from("**/*.rs")),
@@ -1833,6 +1918,7 @@ mod tests {
             case_insensitive: Some(false),
             file_type: None,
             head_limit: Some(10),
+            truncation: None,
             offset: Some(0),
             multiline: Some(false),
         })
@@ -1848,6 +1934,7 @@ mod tests {
         std::fs::write(&file, "one\nhit two\nhit three\nfour\nfive\n").unwrap();
         let grep = |after: Option<usize>, context: Option<usize>| {
             grep_search(&GrepSearchInput {
+                paths: None,
                 pattern: String::from("hit"),
                 path: Some(file.to_string_lossy().into_owned()),
                 glob: None,
@@ -1861,6 +1948,7 @@ mod tests {
                 case_insensitive: None,
                 file_type: None,
                 head_limit: None,
+                truncation: None,
                 offset: None,
                 multiline: None,
             })
@@ -1901,6 +1989,7 @@ mod tests {
         std::fs::write(dir.join("tests/it.rs"), "needle").unwrap();
         let grep = |glob: &str, glob_exclude: Vec<String>| {
             let mut filenames = grep_search(&GrepSearchInput {
+                paths: None,
                 pattern: String::from("needle"),
                 path: Some(dir.to_string_lossy().into_owned()),
                 glob: Some(String::from(glob)),
@@ -1914,6 +2003,7 @@ mod tests {
                 case_insensitive: None,
                 file_type: None,
                 head_limit: None,
+                truncation: None,
                 offset: None,
                 multiline: None,
             })
@@ -1958,6 +2048,7 @@ mod tests {
         }
         let grep = |path: PathBuf| {
             grep_search(&GrepSearchInput {
+                paths: None,
                 pattern: String::from("needle"),
                 path: Some(path.to_string_lossy().into_owned()),
                 glob: None,
@@ -1971,6 +2062,7 @@ mod tests {
                 case_insensitive: None,
                 file_type: None,
                 head_limit: None,
+                truncation: None,
                 offset: None,
                 multiline: None,
             })
@@ -2002,6 +2094,7 @@ mod tests {
         std::fs::write(&file, "struct Foo {\n    bar: u8,\n}\nfn other() {}\n").unwrap();
         let grep = |output_mode: &str, multiline: Option<bool>| {
             grep_search(&GrepSearchInput {
+                paths: None,
                 pattern: String::from(r"struct Foo \{.*?\}"),
                 path: Some(file.to_string_lossy().into_owned()),
                 glob: None,
@@ -2015,6 +2108,7 @@ mod tests {
                 case_insensitive: None,
                 file_type: None,
                 head_limit: None,
+                truncation: None,
                 offset: None,
                 multiline,
             })
@@ -2043,6 +2137,7 @@ mod tests {
         std::fs::write(&file, "use a;\nuse b;\nfn main() {}\n").unwrap();
         let grep = |pattern: &str, output_mode: &str, multiline: Option<bool>| {
             grep_search(&GrepSearchInput {
+                paths: None,
                 pattern: String::from(pattern),
                 path: Some(file.to_string_lossy().into_owned()),
                 glob: None,
@@ -2056,6 +2151,7 @@ mod tests {
                 case_insensitive: None,
                 file_type: None,
                 head_limit: None,
+                truncation: None,
                 offset: None,
                 multiline,
             })
@@ -2126,6 +2222,7 @@ mod tests {
         std::fs::write(&file, "use a;\r\nuse b;\r\nfn main() {}\r\n").unwrap();
         let grep = |output_mode: &str, multiline: Option<bool>| {
             grep_search(&GrepSearchInput {
+                paths: None,
                 pattern: String::from(";$"),
                 path: Some(file.to_string_lossy().into_owned()),
                 glob: None,
@@ -2139,6 +2236,7 @@ mod tests {
                 case_insensitive: None,
                 file_type: None,
                 head_limit: None,
+                truncation: None,
                 offset: None,
                 multiline,
             })
@@ -2369,6 +2467,21 @@ mod tests {
     }
 
     #[test]
+    fn read_reports_source_bytes_before_selection() {
+        let path = temp_path("source-bytes.txt");
+        let source = "café\r\nsecond\n";
+        let path = path.to_string_lossy();
+        write_file(&path, source).expect("write should succeed");
+
+        for selector in [None, Some("2-2"), Some("raw"), Some("conflicts")] {
+            let output = super::read_file_with_selector(&path, None, Some(1), selector)
+                .expect("read should succeed");
+            let json = serde_json::to_value(output).expect("serialize read output");
+            assert_eq!(json["file"]["totalBytes"], source.len(), "{selector:?}");
+        }
+    }
+
+    #[test]
     fn read_with_selector_range() {
         let path = temp_path("selector-range.txt");
         write_file(
@@ -2408,6 +2521,18 @@ mod tests {
         assert_eq!(output.file.content, "line2\nline3");
         assert_eq!(output.file.start_line, 2);
         assert_eq!(output.file.num_lines, 2);
+    }
+
+    #[test]
+    fn read_with_disjoint_ranges_counts_only_selected_lines() {
+        let path = temp_path("selector-disjoint.txt");
+        let path = path.to_string_lossy();
+        write_file(&path, "one\n\nskip\nfour\nfive").unwrap();
+        let output = super::read_file_with_selector(&path, None, None, Some("2,4-9")).unwrap();
+        assert_eq!(output.file.content, "\nfour\nfive");
+        assert_eq!(output.file.start_line, 2);
+        assert_eq!(output.file.num_lines, 3);
+        assert_eq!(output.file.total_lines, 5);
     }
 
     #[test]

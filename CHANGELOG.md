@@ -5,6 +5,143 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.54] - 2026-12-13
+
+### Fixed
+
+- Markdown blockquotes now keep their quote markers across paragraph breaks (#3542)
+
+## [0.1.53] - 2026-12-13
+
+### Fixed
+
+- Markdown blockquotes now keep their quote markers across line breaks (#3540)
+
+## [0.1.52] - 2026-12-13
+
+### Fixed
+
+- Markdown tables now respect left, center, and right alignment markers in each column (#3538)
+
+## [0.1.51] - 2026-12-13
+
+### Fixed
+
+- Tool call footers now match the displayed width of titles containing wide characters (#3536)
+
+## [0.1.50] - 2026-12-13
+
+### Fixed
+
+- Markdown tables now align by terminal column width so wide characters no longer shift cell borders (#3534)
+
+## [0.1.49] - 2026-12-13
+
+### Fixed
+
+- Warnings for repeated `--output-format` flags now stay on one line even when a value contains a newline (#3532)
+
+## [0.1.48] - 2026-12-13
+
+### Fixed
+
+- JSON usage hints no longer include text from multiline arguments (#3529)
+- Streamed Markdown now preserves partial lines across chunks (#3530)
+
+## [0.1.47] - 2026-12-13
+
+### Fixed
+
+- JSON errors now preserve the full invalid `--output-format` value, including embedded newlines (#3527)
+
+## [0.1.46] - 2026-12-13
+
+### Security
+
+- Allow rules can no longer override read-only or plan mode (#3413)
+- The CLI ignores permission grants from untrusted project settings (#3415)
+
+### Fixed
+
+- `claw -v` now prints the local version, like `claw --version` (#3522)
+- `edit_file` now reports the replacement count and file sizes in bytes before and after editing (#3523)
+- The SDK now checks the client hello against the outgoing byte limit before connecting (#3524)
+
+## [0.1.45] - 2026-12-13
+
+### Fixed
+
+- `claw-analog doctor` now excludes credentials, query strings, and fragments from the host it pings (#3515)
+- The CLI now preserves dots in branch names read from `git status`, such as `release/1.2.3` (#3516)
+- `read_file` now reports whether a byte or line limit shortened a summary in `file.truncatedBy` (#3517)
+
+## [0.1.44] - 2026-12-13
+
+### Fixed
+
+- `read_file` now reports the full source file size in `file.totalBytes`, even when returning only selected lines (#3513)
+
+## [0.1.43] - 2026-12-13
+
+### Fixed
+
+- `read_file` now preserves original line endings and trailing newlines in `:raw` output (#3511)
+
+## [0.1.42] - 2026-12-13
+
+### Fixed
+
+- `read_file` now returns and counts only the requested lines for disjoint ranges such as `:2-4,8-10` (#3509)
+
+## [0.1.41] - 2026-12-13
+
+### Fixed
+
+- `grep_search` now accepts the documented `paths` array to search multiple directories in one call (#3507)
+
+## [0.1.40] - 2026-12-12
+
+### Fixed
+
+- `glob_search` now accepts the documented `paths` array to search multiple directories in one call (#3505)
+
+## [0.1.39] - 2026-12-12
+
+### Fixed
+
+- `grep_search` now applies `head`, `tail`, or `both` truncation to the results remaining after `offset` (#3503)
+
+## [0.1.38] - 2026-12-12
+
+### Fixed
+
+- `read_file` now honors `maxSummaryBytes` on paginated reads without splitting UTF-8 characters (#3499)
+- `grep_search` now shows two lines before and after each match in content mode unless context is explicitly set (#3501)
+
+## [0.1.37] - 2026-12-12
+
+### Fixed
+
+- `read_file` now honors the documented `maxSummaryLines` cap on paginated reads (#3497)
+
+## [0.1.36] - 2026-12-12
+
+### Fixed
+
+- `edit_file` now accepts the documented `old_text` and `new_text` fields (#3495)
+
+## [0.1.35] - 2026-12-12
+
+### Fixed
+
+- `edit_file` now replaces every occurrence when the documented `all` flag is set to `true` (#3493)
+
+## [0.1.34] - 2026-12-12
+
+### Fixed
+
+- `grep_search` now skips files matching the documented `glob_exclude` patterns (#3490)
+
 ## [0.1.33] - 2026-12-12
 
 ### Fixed

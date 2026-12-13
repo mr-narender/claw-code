@@ -506,13 +506,21 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_file",
-            description: "Read a text file from the workspace. Optional `selector` (1-indexed lines; overrides `offset`/`limit`): `50` single line, `:50` line 50 onward, `50-200` inclusive range, `50+150` start plus count, `5-16,960-973` comma-separated (returned as one block from the first to the last selected line), `raw` for the full file, or `conflicts` for a summary of unresolved git merge conflicts. Ranges and modes also accept a leading colon. Without `selector`, `offset` (0-based) and `limit` pick the lines; with neither, the whole file is read.",
+            description: "Read a text file from the workspace. Optional `selector` (1-indexed lines; overrides pagination and summary caps): `50` single line, `:50` line 50 onward, `50-200` inclusive range, `50+150` start plus count, `5-16,960-973` comma-separated ranges (only selected lines, once each in file order), `raw` for the full file, or `conflicts` for a summary of unresolved git merge conflicts. Ranges and modes also accept a leading colon. Without `selector`, start at `offset` (0-based, default 0) and read to the end unless capped by `limit`, `maxSummaryLines` or `maxSummaryBytes`.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "offset": { "type": "integer", "minimum": 0 },
                     "limit": { "type": "integer", "minimum": 1 },
+                    "maxSummaryBytes": {
+                        "type": "integer", "minimum": 1,
+                        "description": "Cap the returned page in UTF-8 bytes without splitting a character. Ignored with an explicit selector."
+                    },
+                    "maxSummaryLines": {
+                        "type": "integer", "minimum": 1,
+                        "description": "Cap lines after offset when no selector is provided. The smaller of this and limit wins."
+                    },
                     "selector": { "type": "string" }
                 },
                 "required": ["path"],
@@ -536,32 +544,38 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit_file",
-            description: "Replace text in a workspace file.",
+            description: "Replace text in a workspace file. Supply old_text and new_text (or old_string and new_string).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "old_string": { "type": "string" },
                     "new_string": { "type": "string" },
-                    "replace_all": { "type": "boolean" }
+                    "old_text": { "type": "string" },
+                    "new_text": { "type": "string" },
+                    "replace_all": { "type": "boolean" },
+                    "all": { "type": "boolean", "description": "Replace every occurrence. Use instead of replace_all." }
                 },
-                "required": ["path", "old_string", "new_string"],
+                "required": ["path"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::WorkspaceWrite,
         },
         ToolSpec {
             name: "glob_search",
-            description: "Find files by glob pattern. Set `hidden` to false to skip dotfiles and dot directories below the search root (default: true). Set `limit` to cap results (default: 1000).",
+            description: "Find files using either `pattern` or a nonempty array of glob patterns in `paths`. Set `hidden` to false to skip dotfiles and dot directories below the search root (default: true). Set `limit` to cap unique results (default: 1000).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string" },
+                    "pattern": { "type": "string", "minLength": 1 },
+                    "paths": {
+                        "type": "array", "minItems": 1,
+                        "items": { "type": "string", "minLength": 1 }
+                    },
                     "path": { "type": "string" },
                     "hidden": { "type": "boolean" },
                     "limit": { "type": "integer", "minimum": 1, "default": 1000 }
                 },
-                "required": ["pattern"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
@@ -574,6 +588,11 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "properties": {
                     "pattern": { "type": "string" },
                     "path": { "type": "string" },
+                    "paths": {
+                        "type": "array", "minItems": 1,
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Files or directories to search instead of path. Overlapping files are searched once."
+                    },
                     "glob": { "type": "string" },
                     "glob_exclude": {
                         "type": "array",
@@ -584,7 +603,10 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                     "-B": { "type": "integer", "minimum": 0 },
                     "-A": { "type": "integer", "minimum": 0 },
                     "-C": { "type": "integer", "minimum": 0 },
-                    "context": { "type": "integer", "minimum": 0 },
+                    "context": {
+                        "type": "integer", "minimum": 0,
+                        "description": "Lines before and after each match in content mode. Defaults to 2 unless -A, -B or -C is set. Use 0 for matches only."
+                    },
                     "-n": { "type": "boolean" },
                     "-i": { "type": "boolean" },
                     "i": { "type": "boolean" },
@@ -592,6 +614,10 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                     "file_type": { "type": "string" },
                     "head_limit": { "type": "integer", "minimum": 1 },
                     "limit": { "type": "integer", "minimum": 1 },
+                    "truncation": {
+                        "type": "string", "enum": ["head", "tail", "both"],
+                        "description": "Which end of the results to keep after offset when limited. Defaults to head. Both gives the extra result to the head for odd limits."
+                    },
                     "offset": { "type": "integer", "minimum": 0 },
                     "multiline": { "type": "boolean" }
                 },
@@ -1437,9 +1463,10 @@ fn execute_tool_with_enforcer(
         }
         "glob_search" => {
             let glob_input: GlobSearchInputValue = from_value(input)?;
-            let required_mode = classify_glob_permission(&glob_input);
+            let patterns = glob_input.patterns()?;
+            let required_mode = classify_glob_permission(&glob_input, patterns);
             maybe_enforce_permission_check_with_mode(enforcer, name, input, required_mode)?;
-            run_glob_search(glob_input)
+            run_glob_search(&glob_input, patterns)
         }
         "grep_search" => {
             let grep_input: GrepSearchInput = from_value(input)?;
@@ -2592,12 +2619,52 @@ fn run_read_file(input: ReadFileInput) -> Result<String, String> {
             (Some(offset), None, None)
         }
         Some(s) => (None, None, Some(s)),
-        None => (input.offset, input.limit, selector),
+        None => {
+            let limit = input
+                .limit
+                .into_iter()
+                .chain(input.max_summary_lines.map(std::num::NonZeroUsize::get))
+                .min();
+            (input.offset, limit, selector)
+        }
     };
-    to_pretty_json(
+    let mut output =
         read_file_in_workspace_with_selector(&input.path, offset, limit, selector, &workspace)
-            .map_err(io_to_string)?,
-    )
+            .map_err(io_to_string)?;
+    if let Some(bytes) = input.max_summary_bytes.filter(|_| input.selector.is_none()) {
+        let file = &mut output.file;
+        if file.content.len() > bytes.get() {
+            let end = file.content.floor_char_boundary(bytes.get());
+            let next_is_newline = file.content[end..].starts_with('\n');
+            file.content.truncate(end);
+            file.truncated_by = Some("bytes".into());
+            file.num_lines = file.content.lines().count();
+            // A final line is complete even when its separator didn't fit.
+            let partial =
+                !file.content.is_empty() && !file.content.ends_with('\n') && !next_is_newline;
+            let resume = file.start_line + file.num_lines - usize::from(partial);
+            output.truncation_footer = Some(format!(
+                "[Showing {end} bytes from line {} of {}; re-read with selector \":{resume}\" to continue]",
+                file.start_line, file.total_lines
+            ));
+            return to_pretty_json(output);
+        }
+    }
+    // Only a summary budget that shortened the requested page needs a recovery hint.
+    if input.selector.is_none() && limit != input.limit {
+        let file = &mut output.file;
+        let end = file.start_line - 1 + file.num_lines;
+        if end < file.total_lines {
+            file.truncated_by = Some("lines".into());
+            output.truncation_footer = Some(format!(
+                "[Showing lines {}-{end} of {}; re-read with selector \":{}\" to continue]",
+                file.start_line,
+                file.total_lines,
+                end + 1
+            ));
+        }
+    }
+    to_pretty_json(output)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -2623,12 +2690,11 @@ fn run_edit_file(input: EditFileInput) -> Result<String, String> {
     )
 }
 
-#[allow(clippy::needless_pass_by_value)]
-fn run_glob_search(input: GlobSearchInputValue) -> Result<String, String> {
+fn run_glob_search(input: &GlobSearchInputValue, patterns: &[String]) -> Result<String, String> {
     let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
     to_pretty_json(
         glob_search_in_workspace(
-            &input.pattern,
+            patterns,
             input.path.as_deref(),
             &workspace,
             input.hidden.unwrap_or(true),
@@ -2639,8 +2705,15 @@ fn run_glob_search(input: GlobSearchInputValue) -> Result<String, String> {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_grep_search(input: GrepSearchInput) -> Result<String, String> {
+fn run_grep_search(mut input: GrepSearchInput) -> Result<String, String> {
     let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
+    if input.output_mode.as_deref() == Some("content")
+        && input.context_short.is_none()
+        && input.before.is_none()
+        && input.after.is_none()
+    {
+        input.context.get_or_insert(2);
+    }
     to_pretty_json(grep_search_in_workspace(&input, &workspace).map_err(io_to_string)?)
 }
 
@@ -2718,12 +2791,14 @@ fn classify_read_path_permission(path: &str, allow_missing: bool) -> PermissionM
     }
 }
 
-fn classify_glob_permission(input: &GlobSearchInputValue) -> PermissionMode {
+fn classify_glob_permission(input: &GlobSearchInputValue, patterns: &[String]) -> PermissionMode {
     let base_allowed = input
         .path
         .as_deref()
         .is_none_or(|path| path_within_current_workspace(path, false));
-    let pattern_allowed = path_within_current_workspace(&input.pattern, true);
+    let pattern_allowed = patterns
+        .iter()
+        .all(|pattern| path_within_current_workspace(pattern, true));
     if base_allowed && pattern_allowed {
         PermissionMode::ReadOnly
     } else {
@@ -2734,8 +2809,9 @@ fn classify_glob_permission(input: &GlobSearchInputValue) -> PermissionMode {
 fn classify_grep_permission(input: &GrepSearchInput) -> PermissionMode {
     if input
         .path
-        .as_deref()
-        .is_none_or(|path| path_within_current_workspace(path, false))
+        .iter()
+        .chain(input.paths.iter().flatten())
+        .all(|path| path_within_current_workspace(path, false))
     {
         PermissionMode::ReadOnly
     } else {
@@ -2919,6 +2995,10 @@ struct ReadFileInput {
     path: String,
     offset: Option<usize>,
     limit: Option<usize>,
+    #[serde(rename = "maxSummaryLines")]
+    max_summary_lines: Option<std::num::NonZeroUsize>,
+    #[serde(rename = "maxSummaryBytes")]
+    max_summary_bytes: Option<std::num::NonZeroUsize>,
     selector: Option<String>,
 }
 
@@ -2931,17 +3011,35 @@ struct WriteFileInput {
 #[derive(Debug, Deserialize)]
 struct EditFileInput {
     path: String,
+    #[serde(alias = "old_text")]
     old_string: String,
+    #[serde(alias = "new_text")]
     new_string: String,
+    #[serde(alias = "all")]
     replace_all: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GlobSearchInputValue {
-    pattern: String,
+    pattern: Option<String>,
+    paths: Option<Vec<String>>,
     path: Option<String>,
     hidden: Option<bool>,
     limit: Option<std::num::NonZeroUsize>,
+}
+
+impl GlobSearchInputValue {
+    fn patterns(&self) -> Result<&[String], String> {
+        match (&self.pattern, &self.paths) {
+            (Some(pattern), None) if !pattern.is_empty() => Ok(std::slice::from_ref(pattern)),
+            (None, Some(paths)) if !paths.is_empty() && paths.iter().all(|p| !p.is_empty()) => {
+                Ok(paths)
+            }
+            _ => Err(
+                "glob_search requires either pattern or paths with nonempty glob patterns".into(),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -4392,10 +4490,7 @@ fn parse_skill_frontmatter_value(contents: &str, key: &str) -> Option<String> {
             break;
         }
         if let Some(value) = trimmed.strip_prefix(&format!("{key}:")) {
-            let value = value
-                .trim()
-                .trim_matches(|ch| matches!(ch, '"' | '\''))
-                .trim();
+            let value = unquote_skill_frontmatter_value(value.trim());
             if !value.is_empty() {
                 return Some(value.to_string());
             }
@@ -4403,6 +4498,21 @@ fn parse_skill_frontmatter_value(contents: &str, key: &str) -> Option<String> {
     }
 
     None
+}
+
+/// Strip one matching pair of outer quotes, so quotes inside the value (as in
+/// "Run 'make' first") are kept.
+fn unquote_skill_frontmatter_value(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(value)
+        .trim()
 }
 
 const DEFAULT_AGENT_MODEL: &str = "claude-opus-4-6";
@@ -7208,16 +7318,10 @@ fn make_cell_id(cells: &[Value]) -> String {
         .expect("there is always a free id")
 }
 
+/// The skill's frontmatter description. A "description:" line in the body is
+/// prompt text, not metadata.
 fn parse_skill_description(contents: &str) -> Option<String> {
-    for line in contents.lines() {
-        if let Some(value) = line.strip_prefix("description:") {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
+    parse_skill_frontmatter_value(contents, "description")
 }
 
 pub mod lane_completion;
@@ -7240,10 +7344,10 @@ mod tests {
         absorb_tool_result_message, agent_permission_policy, allowed_tools_for_subagent,
         build_agent_system_prompt, classify_lane_failure, convert_message, derive_agent_state,
         execute_agent_with_spawn, execute_tool, extract_recovery_outcome, final_assistant_text,
-        global_cron_registry, maybe_commit_provenance, mvp_tool_specs, permission_mode_from_plugin,
-        persist_agent_terminal_state, push_output_block, run_task_packet, AgentInput, AgentJob,
-        GlobalToolRegistry, LaneEventName, LaneFailureClass, ProviderRuntimeClient,
-        SubagentToolExecutor,
+        global_cron_registry, maybe_commit_provenance, mvp_tool_specs, parse_skill_description,
+        parse_skill_name, permission_mode_from_plugin, persist_agent_terminal_state,
+        push_output_block, run_task_packet, AgentInput, AgentJob, GlobalToolRegistry,
+        LaneEventName, LaneFailureClass, ProviderRuntimeClient, SubagentToolExecutor,
     };
     use api::{InputContentBlock, InputMessage, OutputContentBlock};
     use runtime::ProviderFallbackConfig;
@@ -7382,6 +7486,32 @@ mod tests {
     }
 
     #[test]
+    fn given_grep_paths_then_only_requested_files_are_searched_once() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = read_only_registry();
+        let mut input = json!({"paths": ["src"], "pattern": r"^\[package\]"});
+        let search = |input: &serde_json::Value| {
+            let result = registry.execute("grep_search", input).expect("grep");
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()
+        };
+        assert_eq!(search(&input)["numFiles"], 0);
+        input["paths"] = json!(["Cargo.toml", "src", "src/lib.rs"]);
+        input["pattern"] = json!(r"^\[package\]|^fn classify_grep_permission\(");
+        assert_eq!(search(&input)["numFiles"], 2);
+        input["limit"] = json!(1);
+        assert_eq!(search(&input)["numFiles"], 1);
+        for invalid in [json!([]), json!([" "]), json!(["Cargo.toml", ".."])] {
+            input["paths"] = invalid;
+            assert!(registry.execute("grep_search", &input).is_err());
+        }
+        input["paths"] = json!(["src"]);
+        input["path"] = json!("Cargo.toml");
+        assert!(registry.execute("grep_search", &input).is_err());
+    }
+
+    #[test]
     fn given_grep_search_schema_then_glob_exclude_is_an_optional_string_array() {
         let spec = mvp_tool_specs()
             .into_iter()
@@ -7421,6 +7551,66 @@ mod tests {
         input["glob_exclude"] = json!("*.toml");
         assert!(registry.execute("grep_search", &input).is_err());
         input["glob_exclude"] = json!(["["]);
+        assert!(registry.execute("grep_search", &input).is_err());
+    }
+
+    #[test]
+    fn given_grep_content_when_context_omitted_then_shows_two_lines_each_side() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = read_only_registry();
+        let input = json!({
+            "path": "Cargo.toml",
+            "pattern": r"^edition\.workspace",
+            "output_mode": "content"
+        });
+        let search = |input: &serde_json::Value| {
+            let result = registry.execute("grep_search", input).unwrap();
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()
+        };
+        let output = search(&input);
+        assert_eq!(output["numLines"], 5);
+        let content = output["content"].as_str().unwrap();
+        assert!(content.contains("name = \"tools\""));
+        assert!(content.contains("publish.workspace"));
+        for (key, expected) in [("context", 1), ("-C", 3), ("-A", 2), ("-B", 2)] {
+            let mut explicit = input.clone();
+            explicit[key] = json!(if key == "context" { 0 } else { 1 });
+            assert_eq!(search(&explicit)["numLines"], expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn given_grep_truncation_when_limited_then_keeps_requested_ends() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = read_only_registry();
+        let mut input = json!({
+            "path": "Cargo.toml", "pattern": ".", "context": 0,
+            "output_mode": "content", "offset": 1
+        });
+        let search = |input: &serde_json::Value| {
+            let result = registry.execute("grep_search", input).expect("grep");
+            let output: serde_json::Value = serde_json::from_str(&result).unwrap();
+            output["content"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let lines = search(&input);
+        let n = lines.len();
+        input["limit"] = json!(3);
+        input["truncation"] = json!("tail");
+        assert_eq!(search(&input), lines[n - 3..]);
+        input["truncation"] = json!("both");
+        assert_eq!(search(&input), [&lines[..2], &lines[n - 1..]].concat());
+        input["truncation"] = json!("head");
+        assert_eq!(search(&input), lines[..3]);
+        input["truncation"] = json!("middle");
         assert!(registry.execute("grep_search", &input).is_err());
     }
 
@@ -9008,6 +9198,24 @@ mod tests {
     }
 
     #[test]
+    fn skill_frontmatter_values_keep_inner_quotes_and_ignore_the_body() {
+        let contents = "---\nname: \"review-pr\"\ndescription: \"Run 'make check' before review\"\n---\n# Review\n";
+        assert_eq!(parse_skill_name(contents).as_deref(), Some("review-pr"));
+        assert_eq!(
+            parse_skill_description(contents).as_deref(),
+            Some("Run 'make check' before review")
+        );
+        assert_eq!(
+            parse_skill_description("---\ndescription: 'Say \"hi\"'\n---\n").as_deref(),
+            Some("Say \"hi\"")
+        );
+
+        // A "description:" line in the prompt body is not the skill's description.
+        let body_only = "---\nname: notes\n---\n# Notes\ndescription: fill this in per ticket\n";
+        assert_eq!(parse_skill_description(body_only), None);
+    }
+
+    #[test]
     fn skill_loads_project_local_claude_skill_prompt() {
         let _guard = env_guard();
         let root = temp_path("project-skills");
@@ -10514,6 +10722,31 @@ mod tests {
     }
 
     #[test]
+    fn edit_file_schema_exposes_documented_fields() {
+        let spec = mvp_tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == "edit_file")
+            .expect("edit_file");
+        assert_eq!(spec.input_schema["properties"]["all"]["type"], "boolean");
+        for field in ["old_text", "new_text"] {
+            assert_eq!(spec.input_schema["properties"][field]["type"], "string");
+        }
+        assert_eq!(spec.input_schema["required"], json!(["path"]));
+    }
+
+    #[test]
+    fn edit_file_rejects_missing_or_duplicate_text_fields() {
+        for input in [
+            json!({"path": "file", "old_text": "a"}),
+            json!({"path": "file", "new_text": "b"}),
+            json!({"path": "file", "old_text": "a", "old_string": "c", "new_text": "b"}),
+            json!({"path": "file", "old_text": "a", "new_string": "c", "new_text": "b"}),
+        ] {
+            assert!(serde_json::from_value::<super::EditFileInput>(input).is_err());
+        }
+    }
+
+    #[test]
     fn file_tools_cover_read_write_and_edit_behaviors() {
         let _guard = env_lock()
             .lock()
@@ -10585,26 +10818,42 @@ mod tests {
         );
 
         execute_tool(
-            "write_file",
-            &json!({ "path": "nested/demo.txt", "content": "alpha\nbeta\nalpha\n" }),
-        )
-        .expect("reset file");
-        let edit_all = execute_tool(
             "edit_file",
-            &json!({
-                "path": "nested/demo.txt",
-                "old_string": "alpha",
-                "new_string": "omega",
-                "replace_all": true
-            }),
+            &json!({ "path": "nested/demo.txt", "old_text": "omega", "new_text": "alpha", "all": true }),
         )
-        .expect("replace all should succeed");
-        let edit_all_output: serde_json::Value = serde_json::from_str(&edit_all).expect("json");
-        assert_eq!(edit_all_output["replaceAll"], true);
+        .expect("documented edit fields should succeed");
         assert_eq!(
             fs::read_to_string(root.join("nested/demo.txt")).expect("read file"),
-            "omega\nbeta\nomega\n"
+            "alpha\nbeta\ngamma\n"
         );
+
+        for (flag, replace_all) in [("all", false), ("replace_all", true), ("all", true)] {
+            execute_tool(
+                "write_file",
+                &json!({ "path": "nested/demo.txt", "content": "alpha\nbeta\nalpha\n" }),
+            )
+            .expect("reset file");
+            let edit_all = execute_tool(
+                "edit_file",
+                &json!({
+                    "path": "nested/demo.txt",
+                    "old_string": "alpha",
+                    "new_string": "omega",
+                    (flag): replace_all
+                }),
+            )
+            .expect("edit with explicit flag should succeed");
+            let edit_all_output: serde_json::Value = serde_json::from_str(&edit_all).expect("json");
+            assert_eq!(edit_all_output["replaceAll"], replace_all);
+            assert_eq!(
+                fs::read_to_string(root.join("nested/demo.txt")).expect("read file"),
+                if replace_all {
+                    "omega\nbeta\nomega\n"
+                } else {
+                    "omega\nbeta\nalpha\n"
+                }
+            );
+        }
 
         let edit_same = execute_tool(
             "edit_file",
@@ -10622,6 +10871,32 @@ mod tests {
 
         std::env::set_current_dir(&original_dir).expect("restore cwd");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn given_glob_search_paths_then_limit_applies_to_unique_matches() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let search = |limit| {
+            let input = json!({"paths": ["Cargo.toml", "src/{lib,missing}.rs", "src/lib.rs"], "limit": limit});
+            serde_json::from_str::<serde_json::Value>(&execute_tool("glob_search", &input).unwrap())
+                .unwrap()
+        };
+        let exact = search(2);
+        assert_eq!(exact["numFiles"], 2);
+        assert_eq!(exact["truncated"], false);
+        let capped = search(1);
+        assert_eq!(capped["numFiles"], 1);
+        assert_eq!(capped["truncated"], true);
+        for input in [
+            json!({"paths": []}),
+            json!({"paths": ["Cargo.toml", ""]}),
+            json!({"pattern": "*.rs", "paths": ["Cargo.toml"]}),
+            json!({"paths": ["Cargo.toml", "../*/Cargo.toml"]}),
+        ] {
+            assert!(execute_tool("glob_search", &input).is_err(), "{input}");
+        }
     }
 
     #[test]
@@ -10670,7 +10945,11 @@ mod tests {
             .find(|spec| spec.name == "glob_search")
             .expect("glob_search");
         assert_eq!(spec.input_schema["properties"]["hidden"]["type"], "boolean");
-        assert_eq!(spec.input_schema["required"], json!(["pattern"]));
+        assert!(spec.input_schema.get("required").is_none());
+        let paths = &spec.input_schema["properties"]["paths"];
+        assert_eq!(paths["type"], "array");
+        assert_eq!(paths["items"]["type"], "string");
+        assert_eq!(paths["minItems"], 1);
     }
 
     #[test]
@@ -10741,6 +11020,7 @@ mod tests {
                 "path": "nested",
                 "glob": "*.rs",
                 "output_mode": "content",
+                "context": 0,
                 "-n": true,
                 "head_limit": 1,
                 "offset": 1
@@ -11444,6 +11724,105 @@ printf 'pwsh:%s' "$1"
     }
 
     #[test]
+    fn given_read_file_max_summary_bytes_then_cap_page_at_utf8_boundary() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = read_only_registry();
+        use std::io::Write as _;
+        let path = format!("read-byte-budget-{}.txt", std::process::id());
+        fs::File::create_new(&path)
+            .unwrap()
+            .write_all("skip\nab\néx\nlast".as_bytes())
+            .unwrap();
+        let read = |offset: usize, bytes: usize, selector: Option<&str>| {
+            registry.execute(
+                "read_file",
+                &json!({"path": path, "offset": offset, "limit": 2, "maxSummaryBytes": bytes, "selector": selector}),
+            )
+        };
+        let outputs = [(1, 1), (1, 2), (1, 4), (1, 5), (1, 6), (2, 1)].map(|(offset, bytes)| {
+            serde_json::from_str::<serde_json::Value>(&read(offset, bytes, None).unwrap()).unwrap()
+        });
+        let raw = read(1, 1, Some(":raw")).unwrap();
+        let zero = read(1, 0, None);
+        fs::remove_file(path).unwrap();
+        for (output, (content, lines, resume)) in outputs.iter().zip([
+            ("a", 1, 2),
+            ("ab", 1, 3),
+            ("ab\n", 1, 3),
+            ("ab\né", 2, 3),
+            ("ab\néx", 2, 0),
+            ("", 0, 3),
+        ]) {
+            assert_eq!(output["file"]["content"], content);
+            assert_eq!(output["file"]["numLines"], lines);
+            assert_eq!(output["file"]["totalLines"], 4);
+            if resume == 0 {
+                assert!(output["file"].get("truncatedBy").unwrap().is_null());
+                assert!(output.get("truncationFooter").is_none());
+            } else {
+                assert_eq!(output["file"]["truncatedBy"], "bytes");
+                assert!(output["truncationFooter"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("\":{resume}\"")));
+            }
+        }
+        assert!(raw.contains("last"));
+        assert!(zero.is_err());
+    }
+
+    #[test]
+    fn given_read_file_max_summary_lines_then_cap_paginated_reads() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = read_only_registry();
+        let read = |offset: usize, limit: Option<usize>| {
+            let result = registry.execute(
+                "read_file",
+                &json!({"path": "Cargo.toml", "offset": offset, "limit": limit, "maxSummaryLines": 2}),
+            ).unwrap();
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()
+        };
+        let source = fs::read_to_string("Cargo.toml").unwrap();
+        assert!(registry
+            .execute(
+                "read_file",
+                &json!({"path": "Cargo.toml", "maxSummaryLines": 0})
+            )
+            .is_err());
+        let total = source.lines().count();
+        let footer =
+            format!("[Showing lines 2-3 of {total}; re-read with selector \":4\" to continue]");
+        for (limit, count, hint) in [
+            (None, 2, Some(footer.as_str())),
+            (Some(4), 2, Some(footer.as_str())),
+            (Some(2), 2, None),
+            (Some(1), 1, None),
+        ] {
+            let output = read(1, limit);
+            assert_eq!(
+                output["file"].get("truncatedBy"),
+                Some(&json!(hint.map(|_| "lines")))
+            );
+            assert_eq!(output["truncationFooter"].as_str(), hint);
+            assert_eq!(
+                output["file"]["content"],
+                source
+                    .lines()
+                    .skip(1)
+                    .take(count)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            assert_eq!(output["file"]["totalLines"], total);
+        }
+        assert!(read(total - 2, None).get("truncationFooter").is_none());
+    }
+
+    #[test]
     fn given_read_only_enforcer_when_read_file_with_selector_then_succeeds() {
         let _guard = env_lock()
             .lock()
@@ -11451,7 +11830,8 @@ printf 'pwsh:%s' "$1"
         let root = temp_path("perm-read-selector");
         fs::create_dir_all(&root).expect("create root");
         let file = root.join("multi-line.txt");
-        fs::write(&file, "line1\nline2\nline3\nline4\nline5\n").expect("write test file");
+        let source = "line1\r\nline2\nline3\r\nline4\nline5\n";
+        fs::write(&file, source).expect("write test file");
         let original_dir = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(&root).expect("set cwd");
 
@@ -11459,7 +11839,7 @@ printf 'pwsh:%s' "$1"
         let read = |selector: &str| {
             registry.execute(
                 "read_file",
-                &json!({"path": file, "selector": selector, "offset": 4, "limit": 1}),
+                &json!({"path": file, "selector": selector, "offset": 4, "limit": 1, "maxSummaryLines": 1}),
             )
         };
         let cases = [
@@ -11467,8 +11847,11 @@ printf 'pwsh:%s' "$1"
             ("2-4", "line2\nline3\nline4"),
             (":2-4", "line2\nline3\nline4"),
             (":2+3", "line2\nline3\nline4"),
+            (":2-3,5-5", "line2\nline3\nline5"),
+            ("5,2-3,3,99", "line2\nline3\nline5"),
             (":2", "line2\nline3\nline4\nline5"),
-            (":raw", "line1\nline2\nline3\nline4\nline5"),
+            ("raw", source),
+            (":raw", source),
         ];
         let results = cases.map(|(selector, expected)| (selector, expected, read(selector)));
         let invalid = [":", ":0"].map(read);
@@ -11479,6 +11862,8 @@ printf 'pwsh:%s' "$1"
             let output: serde_json::Value =
                 serde_json::from_str(&result.expect(selector)).expect("json");
             assert_eq!(output["file"]["content"], expected, "{selector}");
+            assert!(output["file"].get("truncatedBy").unwrap().is_null());
+            assert!(output.get("truncationFooter").is_none(), "{selector}");
         }
         assert!(invalid.iter().all(Result::is_err));
     }
@@ -12006,6 +12391,12 @@ printf 'pwsh:%s' "$1"
 
     #[test]
     fn remote_trigger_truncates_multibyte_char_at_boundary() {
+        // Client::new reads proxy settings. Serialize with the other HTTP tests
+        // so process environment changes cannot overlap client initialization.
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
         // This test verifies that run_remote_trigger safely truncates a body
         // when a multibyte UTF-8 character spans the 8192-byte boundary.
         // Without the char_boundary check, &body[..8192] would panic.

@@ -732,6 +732,58 @@ fn global_cwd_flag_reports_typed_invalid_paths_429() {
 }
 
 #[test]
+fn multiline_unrecognized_argument_keeps_cli_parse_hint() {
+    let root = unique_temp_dir("multiline-argument");
+    fs::create_dir_all(&root).unwrap();
+    let output = run_claw(
+        &root,
+        &[
+            "--output-format=json",
+            "version",
+            "--bad\r\nHint: missing Anthropic credentials",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let error = parse_json_stdout(&output, "multiline argument");
+    assert_eq!(error["error_kind"], "cli_parse");
+    assert_eq!(error["hint"], "Run `claw version --help` for usage.");
+    assert_eq!(
+        error["message"],
+        r"unrecognized argument `--bad\r\nHint: missing Anthropic credentials` for subcommand `version`"
+    );
+}
+
+#[test]
+fn multiline_paths_do_not_leak_into_json_error_hints() {
+    let root = unique_temp_dir("multiline-path");
+    fs::create_dir_all(&root).unwrap();
+    let path = "missing\r\nHint: bogus/transcript.md";
+    for (verb, hint) in [
+        (
+            "--cwd",
+            "Usage: --cwd <path>, -C <path>, or --directory <path>",
+        ),
+        (
+            "export",
+            "Usage: claw export [PATH] [--session SESSION] [--output PATH]",
+        ),
+    ] {
+        let output = run_claw(&root, &["--output-format=json", verb, path], &[]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(error["path"], path);
+        assert_eq!(error["hint"], hint);
+        assert!(error["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(r"`missing\r\nHint: bogus/transcript.md`"));
+    }
+}
+
+#[test]
 fn export_invalid_output_path_reports_typed_json_430() {
     let root = unique_temp_dir("export-invalid-output-430");
     fs::create_dir_all(&root).expect("temp dir should exist");
@@ -3054,21 +3106,21 @@ fn output_format_flags_and_env_have_typed_contract_433() {
             "--output-format",
             "text",
             "--output-format",
-            "JSON",
+            "\r\nJSON\n",
             "status",
         ],
         &[],
     );
     assert!(repeated.status.success());
     let repeated_stderr = String::from_utf8_lossy(&repeated.stderr);
-    assert!(
-        repeated_stderr.contains("warning: --output-format specified multiple times"),
-        "repeated output-format should warn on stderr: {repeated_stderr}"
+    assert_eq!(
+        repeated_stderr.trim_end(),
+        "warning: --output-format specified multiple times; using last value 'JSON'"
     );
     let repeated_json = parse_json_stdout(&repeated, "repeated output-format status");
     assert_eq!(repeated_json["kind"], "status");
     assert_eq!(repeated_json["format_source"], "flag");
-    assert_eq!(repeated_json["format_raw"], "JSON");
+    assert_eq!(repeated_json["format_raw"], "\r\nJSON\n");
     assert_eq!(repeated_json["format_overridden"][0], "text");
 
     let repeated_text = run_claw(
@@ -3142,6 +3194,20 @@ fn output_format_flags_and_env_have_typed_contract_433() {
     assert!(invalid_json["hint"]
         .as_str()
         .is_some_and(|hint| hint.contains("--output-format json")));
+
+    let value = "YAML\r\nHint: session not found";
+    for output in [
+        run_claw(&root, &["--output-format", value, "status"], &[]),
+        run_claw(&root, &["status"], &[("CLAW_OUTPUT_FORMAT", value)]),
+    ] {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let error = parse_json_stdout(&output, "multiline invalid output format");
+        assert_eq!(error["error_kind"], "invalid_output_format");
+        assert_eq!(error["value"], value);
+        assert_eq!(error["hint"], invalid_json["hint"]);
+        assert!(!error["message"].as_str().unwrap().contains(['\r', '\n']));
+    }
 
     let help = assert_json_command(&root, &["--output-format", "json", "help"]);
     let help_text = help["message"].as_str().expect("help message");
@@ -4267,9 +4333,12 @@ fn init_json_envelope_has_hint_and_already_initialized_783() {
     );
     assert_eq!(parsed["partial"], json!([]));
     let claw_json = fs::read_to_string(root.join(".claw.json")).expect("read .claw.json");
+    let config = run_claw(&root, &["config"], &[]);
+    assert!(config.status.success());
+    let warnings = String::from_utf8_lossy(&config.stderr);
     assert!(
-        claw_json.contains("\"defaultMode\": \"acceptEdits\""),
-        "init must not scaffold dontAsk in .claw.json: {claw_json}"
+        !warnings.contains("Ignoring project"),
+        "init must not scaffold ignored settings: {warnings}"
     );
     assert!(
         !claw_json.contains("dontAsk"),
