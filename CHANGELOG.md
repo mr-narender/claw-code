@@ -5,6 +5,122 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.73] - 2026-12-14
+
+### Fixed
+
+- HTML and math in Markdown now preserve surrounding bold, italic, and strikethrough styles in terminal output (#3583)
+
+## [0.1.72] - 2026-12-14
+
+### Fixed
+
+- Markdown footnote references now preserve surrounding bold, italic, and strikethrough styles in terminal output (#3581)
+
+## [0.1.71] - 2026-12-14
+
+### Fixed
+
+- Markdown image markers now preserve surrounding bold, italic, and strikethrough styles in terminal output (#3578)
+
+## [0.1.70] - 2026-12-14
+
+### Fixed
+
+- Terminal output no longer adds extra blank lines after Markdown headings (#3576)
+- WebFetch omits script and style content from fetched HTML (#3577)
+
+## [0.1.69] - 2026-12-14
+
+### Fixed
+
+- Terminal output no longer adds extra blank lines before Markdown headings (#3574)
+
+## [0.1.68] - 2026-12-14
+
+### Fixed
+
+- Terminal output no longer adds extra blank lines after Markdown blockquotes (#3572)
+
+## [0.1.67] - 2026-12-14
+
+### Fixed
+
+- Terminal output no longer adds extra blank lines after nested Markdown lists (#3570)
+- Terminal output preserves Markdown bold and italic on inline code (#3569)
+
+## [0.1.66] - 2026-12-14
+
+### Fixed
+
+- Terminal output preserves Markdown strikethrough on inline code (#3567)
+
+## [0.1.65] - 2026-12-14
+
+### Fixed
+
+- Terminal output preserves Markdown strikethrough (#3565)
+
+## [0.1.64] - 2026-12-14
+
+### Fixed
+
+- Streamed Markdown preserves paragraph breaks across chunk boundaries (#3563)
+
+## [0.1.63] - 2026-12-14
+
+### Fixed
+
+- Markdown code fences retain syntax highlighting when metadata follows the language name (#3561)
+
+## [0.1.62] - 2026-12-14
+
+### Fixed
+
+- Markdown code frame footers start on a new line even when the last line of code has no trailing newline (#3559)
+
+## [0.1.61] - 2026-12-14
+
+### Fixed
+
+- Markdown table borders stay aligned when cells contain tabs (#3557)
+
+## [0.1.60] - 2026-12-14
+
+### Fixed
+
+- Markdown table columns stay aligned when cells span multiple lines (#3555)
+
+## [0.1.59] - 2026-12-14
+
+### Fixed
+
+- Newline entities in Markdown table links no longer duplicate blockquote markers (#3553)
+
+## [0.1.58] - 2026-12-14
+
+### Fixed
+
+- Nested Markdown blockquotes now retain their depth after newline entities (#3551)
+
+## [0.1.57] - 2026-12-13
+
+### Fixed
+
+- Markdown blockquotes now preserve quote markers across multiline inline HTML (#3548)
+
+## [0.1.56] - 2026-12-13
+
+### Fixed
+
+- Multiline Markdown links now preserve blockquote markers (#3546)
+
+## [0.1.55] - 2026-12-13
+
+### Fixed
+
+- Markdown blockquotes now preserve nested quote depth (#3544)
+
 ## [0.1.54] - 2026-12-13
 
 ### Fixed

@@ -2,7 +2,7 @@ use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 
 use crossterm::cursor::{MoveToColumn, RestorePosition, SavePosition};
-use crossterm::style::{Color, Print, ResetColor, SetForegroundColor, Stylize};
+use crossterm::style::{Color, Print, ResetColor, SetForegroundColor, StyledContent, Stylize};
 use crossterm::terminal::{Clear, ClearType};
 use crossterm::{execute, queue};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -122,6 +122,13 @@ enum ListKind {
     Ordered { next_index: u64 },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListState {
+    kind: ListKind,
+    quote_depth: usize,
+    loose: bool,
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 struct TableState {
     alignments: Vec<Alignment>,
@@ -134,7 +141,8 @@ struct TableState {
 
 impl TableState {
     fn push_cell(&mut self) {
-        let cell = self.current_cell.trim().to_string();
+        // Terminal tab stops depend on the cursor column, unlike our fixed cell widths.
+        let cell = self.current_cell.trim().replace('\t', " ");
         self.current_row.push(cell);
         self.current_cell.clear();
     }
@@ -156,9 +164,10 @@ impl TableState {
 struct RenderState {
     emphasis: usize,
     strong: usize,
+    strikethrough: usize,
     heading_level: Option<u8>,
     quote: usize,
-    list_stack: Vec<ListKind>,
+    list_stack: Vec<ListState>,
     link_stack: Vec<LinkState>,
     table: Option<TableState>,
 }
@@ -170,20 +179,27 @@ struct LinkState {
 }
 
 impl RenderState {
-    fn style_text(&self, text: &str, theme: &ColorTheme) -> String {
+    fn inline_style<'a>(&self, text: &'a str) -> StyledContent<&'a str> {
         let mut style = text.stylize();
 
-        if matches!(self.heading_level, Some(1 | 2)) || self.strong > 0 {
+        if self.strong > 0 {
             style = style.bold();
         }
         if self.emphasis > 0 {
             style = style.italic();
         }
+        if self.strikethrough > 0 {
+            style = style.crossed_out();
+        }
+        style
+    }
 
+    fn style_text(&self, text: &str, theme: &ColorTheme) -> String {
+        let mut style = self.inline_style(text);
         if let Some(level) = self.heading_level {
             style = match level {
-                1 => style.with(theme.heading),
-                2 => style.white(),
+                1 => style.bold().with(theme.heading),
+                2 => style.bold().white(),
                 3 => style.with(Color::Blue),
                 _ => style.with(Color::Grey),
             };
@@ -310,33 +326,63 @@ impl TerminalRenderer {
         code_language: &mut String,
         in_code_block: &mut bool,
     ) {
+        // Tight definitions can start with inline content instead of a paragraph.
+        // Wait for content: a definition may instead contain another block quote.
+        if state.quote > 0
+            && !*in_code_block
+            && state.table.is_none()
+            && (output.is_empty() || output.ends_with('\n'))
+            && matches!(
+                event,
+                Event::Text(_)
+                    | Event::Code(_)
+                    | Event::InlineHtml(_)
+                    | Event::InlineMath(_)
+                    | Event::DisplayMath(_)
+                    | Event::FootnoteReference(_)
+                    | Event::Start(Tag::Link { .. } | Tag::Image { .. })
+            )
+        {
+            self.write_quote_markers(output, state.quote);
+        }
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
+                Self::ensure_newlines(output, 2);
+                state.heading_level = Some(level as u8);
+                self.write_quote_markers(output, state.quote);
+            }
+            Event::End(TagEnd::DefinitionListTitle | TagEnd::DefinitionListDefinition) => {
                 Self::ensure_newlines(output, 1);
-                Self::start_heading(state, level as u8, output);
             }
-            Event::Start(Tag::Paragraph) if state.quote > 0 && output.ends_with('\n') => {
-                self.write_quote_marker(output);
+            Event::End(TagEnd::Paragraph) => {
+                // Tight items omit paragraph events. A paragraph in a deeper
+                // block quote doesn't tell us anything about the enclosing list.
+                if let Some(list) = state.list_stack.last_mut() {
+                    list.loose |= list.quote_depth == state.quote;
+                }
+                output.push_str("\n\n");
             }
-            Event::End(TagEnd::Paragraph) => output.push_str("\n\n"),
             Event::Start(Tag::BlockQuote(..)) => {
                 Self::ensure_newlines(output, 1);
                 state.quote += 1;
-                self.write_quote_marker(output);
             }
             Event::End(TagEnd::BlockQuote(..)) => {
                 state.quote = state.quote.saturating_sub(1);
-                output.push('\n');
+                Self::ensure_newlines(output, 2);
             }
             Event::End(TagEnd::Heading(..)) => {
                 state.heading_level = None;
-                output.push_str("\n\n");
+                Self::ensure_newlines(output, 2);
             }
-            Event::End(TagEnd::Item) => state.append_raw(output, "\n"),
+            Event::End(TagEnd::Item) => {
+                let loose = state.list_stack.last().is_some_and(|list| list.loose);
+                Self::ensure_newlines(output, if loose { 2 } else { 1 });
+            }
             Event::SoftBreak | Event::HardBreak => {
                 state.append_raw(output, "\n");
-                if state.quote > 0 {
-                    self.write_quote_marker(output);
+                // Buffered links emit continuation markers when the label is flushed.
+                if state.link_stack.is_empty() {
+                    self.write_quote_markers(output, state.quote);
                 }
             }
             Event::Start(Tag::List(first_item)) => {
@@ -345,13 +391,23 @@ impl TerminalRenderer {
                     Some(index) => ListKind::Ordered { next_index: index },
                     None => ListKind::Unordered,
                 };
-                state.list_stack.push(kind);
+                state.list_stack.push(ListState {
+                    kind,
+                    quote_depth: state.quote,
+                    loose: false,
+                });
             }
             Event::End(TagEnd::List(..)) => {
                 state.list_stack.pop();
-                output.push('\n');
+                // A nested list's final item already terminated the parent line.
+                if state.list_stack.is_empty() {
+                    Self::ensure_newlines(output, 2);
+                }
             }
-            Event::Start(Tag::Item) => Self::start_item(state, output),
+            Event::Start(Tag::Item) => {
+                self.write_quote_markers(output, state.quote);
+                Self::start_item(state, output);
+            }
             Event::Start(Tag::CodeBlock(kind)) => {
                 Self::ensure_newlines(output, 2);
                 *in_code_block = true;
@@ -360,10 +416,11 @@ impl TerminalRenderer {
                     CodeBlockKind::Fenced(lang) => lang.to_string(),
                 };
                 code_buffer.clear();
+                self.write_quote_markers(output, state.quote);
                 self.start_code_block(code_language, output);
             }
             Event::End(TagEnd::CodeBlock) => {
-                self.finish_code_block(code_buffer, code_language, output);
+                self.finish_code_block(code_buffer, code_language, output, state.quote);
                 *in_code_block = false;
                 code_language.clear();
                 code_buffer.clear();
@@ -372,29 +429,45 @@ impl TerminalRenderer {
             Event::End(TagEnd::Emphasis) => state.emphasis = state.emphasis.saturating_sub(1),
             Event::Start(Tag::Strong) => state.strong += 1,
             Event::End(TagEnd::Strong) => state.strong = state.strong.saturating_sub(1),
+            Event::Start(Tag::Strikethrough) => state.strikethrough += 1,
+            Event::End(TagEnd::Strikethrough) => {
+                state.strikethrough = state.strikethrough.saturating_sub(1);
+            }
             Event::Code(code) => {
-                let rendered =
-                    format!("{}", format!("`{code}`").with(self.color_theme.inline_code));
-                state.append_raw(output, &rendered);
+                let span = format!("`{code}`");
+                let styled = state.inline_style(&span).with(self.color_theme.inline_code);
+                state.append_raw(output, &styled.to_string());
             }
             Event::Rule => {
                 Self::ensure_newlines(output, 1);
+                self.write_quote_markers(output, state.quote);
                 output.push_str("---\n");
             }
             Event::Text(text) => {
                 self.push_text(text.as_ref(), state, output, code_buffer, *in_code_block);
             }
-            Event::Html(html) | Event::InlineHtml(html) => {
-                state.append_raw(output, &html);
+            Event::Html(html) => self.write_block_lines(output, &html, state.quote),
+            Event::InlineHtml(text) | Event::InlineMath(text) | Event::DisplayMath(text) => {
+                for line in text.split_inclusive('\n') {
+                    // Keep resets before newlines so quote markers stay outside the style.
+                    let content = line.strip_suffix('\n').unwrap_or(line);
+                    let mut styled = state.inline_style(content).to_string();
+                    if line.ends_with('\n') {
+                        styled.push('\n');
+                    }
+                    if state.link_stack.is_empty() && state.table.is_none() {
+                        self.write_block_lines(output, &styled, state.quote);
+                    } else {
+                        state.append_raw(output, &styled);
+                    }
+                }
             }
             Event::FootnoteReference(reference) => {
-                state.append_raw(output, &format!("[{reference}]"));
+                let marker = format!("[{reference}]");
+                state.append_raw(output, &state.inline_style(&marker).to_string());
             }
             Event::TaskListMarker(done) => {
                 state.append_raw(output, if done { "[x] " } else { "[ ] " });
-            }
-            Event::InlineMath(math) | Event::DisplayMath(math) => {
-                state.append_raw(output, &math);
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
                 state.link_stack.push(LinkState {
@@ -409,21 +482,29 @@ impl TerminalRenderer {
                     } else {
                         link.text
                     };
-                    let rendered = format!(
-                        "{}",
-                        format!("[{label}]({})", link.destination)
-                            .underlined()
-                            .with(self.color_theme.link)
-                    );
+                    let markdown = format!("[{label}]({})", link.destination);
+                    let mut rendered = String::new();
+                    for (index, line) in markdown.split('\n').enumerate() {
+                        if index > 0 {
+                            rendered.push('\n');
+                            // Tables prefix each line after laying out the cells.
+                            if state.table.is_none() {
+                                self.write_quote_markers(&mut rendered, state.quote);
+                            }
+                        }
+                        let _ = write!(
+                            rendered,
+                            "{}",
+                            line.underlined().with(self.color_theme.link)
+                        );
+                    }
                     state.append_raw(output, &rendered);
                 }
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
-                let rendered = format!(
-                    "{}",
-                    format!("[image:{dest_url}]").with(self.color_theme.link)
-                );
-                state.append_raw(output, &rendered);
+                let marker = format!("[image:{dest_url}]");
+                let styled = state.inline_style(&marker).with(self.color_theme.link);
+                state.append_raw(output, &styled.to_string());
             }
             Event::Start(Tag::Table(alignments)) => {
                 Self::ensure_newlines(output, 1);
@@ -434,7 +515,7 @@ impl TerminalRenderer {
             }
             Event::End(TagEnd::Table) => {
                 if let Some(table) = state.table.take() {
-                    output.push_str(&self.render_table(&table));
+                    self.write_block_lines(output, &self.render_table(&table), state.quote);
                     output.push_str("\n\n");
                 }
             }
@@ -475,22 +556,30 @@ impl TerminalRenderer {
         }
     }
 
-    fn start_heading(state: &mut RenderState, level: u8, output: &mut String) {
-        state.heading_level = Some(level);
-        if !output.is_empty() {
-            output.push('\n');
+    fn write_quote_markers(&self, output: &mut String, depth: usize) {
+        for _ in 0..depth {
+            let _ = write!(output, "{}", "│ ".with(self.color_theme.quote));
         }
     }
 
-    fn write_quote_marker(&self, output: &mut String) {
-        let _ = write!(output, "{}", "│ ".with(self.color_theme.quote));
+    fn write_block_lines(&self, output: &mut String, text: &str, depth: usize) {
+        if depth == 0 {
+            output.push_str(text);
+            return;
+        }
+        for line in text.split_inclusive('\n') {
+            if output.is_empty() || output.ends_with('\n') {
+                self.write_quote_markers(output, depth);
+            }
+            output.push_str(line);
+        }
     }
 
     fn start_item(state: &mut RenderState, output: &mut String) {
         let depth = state.list_stack.len().saturating_sub(1);
         output.push_str(&"  ".repeat(depth));
 
-        let marker = match state.list_stack.last_mut() {
+        let marker = match state.list_stack.last_mut().map(|list| &mut list.kind) {
             Some(ListKind::Ordered { next_index }) => {
                 let value = *next_index;
                 *next_index += 1;
@@ -516,13 +605,16 @@ impl TerminalRenderer {
         );
     }
 
-    fn finish_code_block(&self, code_buffer: &str, code_language: &str, output: &mut String) {
-        output.push_str(&self.highlight_code(code_buffer, code_language));
+    fn finish_code_block(&self, code_buffer: &str, info: &str, output: &mut String, depth: usize) {
+        let language = info.split_whitespace().next().unwrap_or_default();
+        let mut highlighted = self.highlight_code(code_buffer, language);
+        Self::ensure_newlines(&mut highlighted, 1);
         let _ = write!(
-            output,
+            highlighted,
             "{}",
             "╰─".bold().with(self.color_theme.code_block_border)
         );
+        self.write_block_lines(output, &highlighted, depth);
         output.push_str("\n\n");
     }
 
@@ -536,6 +628,9 @@ impl TerminalRenderer {
     ) {
         if in_code_block {
             code_buffer.push_str(text);
+        } else if text == "\n" {
+            // Style resets hide entity newlines from line-start and block-spacing checks.
+            state.append_raw(output, text);
         } else {
             state.append_styled(output, text, &self.color_theme);
         }
@@ -557,7 +652,8 @@ impl TerminalRenderer {
             .map(|column| {
                 rows.iter()
                     .filter_map(|row| row.get(column))
-                    .map(|cell| visible_width(cell))
+                    .flat_map(|cell| cell.lines())
+                    .map(visible_width)
                     .max()
                     .unwrap_or(0)
             })
@@ -605,24 +701,34 @@ impl TerminalRenderer {
     ) -> String {
         let border = format!("{}", "│".with(self.color_theme.table_border));
         let mut line = String::new();
-        line.push_str(&border);
-
-        for (index, width) in widths.iter().enumerate() {
-            let cell = row.get(index).map_or("", String::as_str);
-            let padding = width.saturating_sub(visible_width(cell));
-            let left = match alignments.get(index) {
-                Some(Alignment::Right) => padding,
-                Some(Alignment::Center) => padding / 2,
-                _ => 0,
-            };
-            line.push_str(&" ".repeat(left + 1));
-            if is_header {
-                let _ = write!(line, "{}", cell.bold().with(self.color_theme.heading));
-            } else {
-                line.push_str(cell);
-            }
-            line.push_str(&" ".repeat(padding - left + 1));
+        let mut cells = row
+            .iter()
+            .map(|cell| cell.lines().peekable())
+            .collect::<Vec<_>>();
+        loop {
             line.push_str(&border);
+
+            for (index, width) in widths.iter().enumerate() {
+                let cell = cells.get_mut(index).and_then(Iterator::next).unwrap_or("");
+                let padding = width.saturating_sub(visible_width(cell));
+                let left = match alignments.get(index) {
+                    Some(Alignment::Right) => padding,
+                    Some(Alignment::Center) => padding / 2,
+                    _ => 0,
+                };
+                line.push_str(&" ".repeat(left + 1));
+                if is_header {
+                    let _ = write!(line, "{}", cell.bold().with(self.color_theme.heading));
+                } else {
+                    line.push_str(cell);
+                }
+                line.push_str(&" ".repeat(padding - left + 1));
+                line.push_str(&border);
+            }
+            if !cells.iter_mut().any(|cell| cell.peek().is_some()) {
+                break;
+            }
+            line.push('\n');
         }
 
         line
@@ -663,9 +769,9 @@ impl TerminalRenderer {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MarkdownStreamState {
     pending: String,
-    /// Track whether the last emitted output ended with a newline.
-    /// Used to ensure proper spacing when resuming from a buffer.
-    last_output_ends_with_newline: bool,
+    // Rendering trims trailing whitespace. Restore the blank line only when
+    // another block arrives, not at the end of the response.
+    needs_separator: bool,
 }
 
 impl MarkdownStreamState {
@@ -679,18 +785,11 @@ impl MarkdownStreamState {
         let mut rendered = renderer.markdown_to_ansi(&ready);
         let stripped = strip_ansi(&rendered);
 
-        // If the previous output didn't end with a newline and this chunk starts
-        // with a block-level element, ensure proper spacing before it.
-        if !self.last_output_ends_with_newline
-            && !rendered.is_empty()
-            && (stripped.starts_with("\u{256d}\u{2500}")
-                || stripped.starts_with("```")
-                || stripped.starts_with("|")
-                || stripped.starts_with("• ")
-                || stripped.starts_with("1. ")
-                || stripped.starts_with("-"))
-        {
-            rendered = format!("\n\n{}", rendered);
+        if rendered.is_empty() {
+            return Some(rendered);
+        }
+        if self.needs_separator {
+            rendered.insert_str(0, "\n\n");
         }
 
         // When markdown ends with a code block closing marker or other block-level element,
@@ -707,7 +806,7 @@ impl MarkdownStreamState {
             }
         }
 
-        self.last_output_ends_with_newline = rendered.ends_with('\n');
+        self.needs_separator = !rendered.ends_with('\n');
         Some(rendered)
     }
 
@@ -720,23 +819,10 @@ impl MarkdownStreamState {
             let pending = std::mem::take(&mut self.pending);
             let mut rendered = renderer.markdown_to_ansi(&pending);
 
-            // If the previous output didn't end with a newline and this output
-            // starts with a block-level element, ensure proper spacing.
-            if !self.last_output_ends_with_newline && !rendered.is_empty() {
-                // Check if output starts with a block element by looking for common markers
-                let stripped = strip_ansi(&rendered);
-                if stripped.starts_with("\u{256d}\u{2500}")
-                    || stripped.starts_with("```")
-                    || stripped.starts_with("|")
-                    || stripped.starts_with("• ")
-                    || stripped.starts_with("1. ")
-                    || stripped.starts_with("-")
-                {
-                    rendered = format!("\n\n{}", rendered);
-                }
+            if self.needs_separator && !rendered.is_empty() {
+                rendered.insert_str(0, "\n\n");
             }
-
-            self.last_output_ends_with_newline = rendered.ends_with('\n');
+            self.needs_separator = false;
             Some(rendered)
         }
     }
@@ -1058,6 +1144,85 @@ mod tests {
     }
 
     #[test]
+    fn renders_strikethrough_without_styling_following_text() {
+        use crossterm::style::Stylize;
+
+        let output = TerminalRenderer::new().render_markdown("~~obsolete~~ current");
+        assert_eq!(output, format!("{} current", "obsolete".crossed_out()));
+    }
+
+    #[test]
+    fn inline_html_and_math_inherit_only_enclosing_inline_styles() {
+        use crossterm::style::Stylize;
+
+        let renderer = TerminalRenderer::new();
+        for (source, text) in [("<br>", "<br>"), ("$x$", "x"), ("$$y$$", "y")] {
+            let output = renderer.render_markdown(&format!("~~***{source}***~~ {source}"));
+            let styled = text.bold().italic().crossed_out();
+            assert_eq!(output, format!("{styled} {text}"));
+        }
+    }
+
+    #[test]
+    fn footnote_references_inherit_only_enclosing_inline_styles() {
+        use crossterm::style::Stylize;
+
+        let output = TerminalRenderer::new().render_markdown("~~***[^old]***~~ [^new]");
+        let old = "[old]".bold().italic().crossed_out();
+        assert_eq!(output, format!("{old} [new]"));
+    }
+
+    #[test]
+    fn image_markers_inherit_inline_styles_only_inside_the_span() {
+        use crossterm::style::Stylize;
+
+        let renderer = TerminalRenderer::new();
+        let output = renderer.render_markdown("~~***![](old.png)***~~ ![](new.png)");
+        let color = renderer.color_theme.link;
+        let old = "[image:old.png]".with(color).bold().italic().crossed_out();
+        let new = "[image:new.png]".with(color);
+        assert_eq!(output, format!("{old} {new}"));
+    }
+
+    #[test]
+    fn strikethrough_applies_only_to_enclosed_inline_code() {
+        use crossterm::style::Stylize;
+
+        let renderer = TerminalRenderer::new();
+        let output = renderer.render_markdown("~~`old`~~ `new`");
+        let color = renderer.color_theme.inline_code;
+        let old = "`old`".with(color).crossed_out();
+        let new = "`new`".with(color);
+        assert_eq!(output, format!("{old} {new}"));
+    }
+
+    #[test]
+    fn inline_code_inherits_emphasis_and_strong_without_color_changes() {
+        use crossterm::style::Stylize;
+
+        let renderer = TerminalRenderer::new();
+        let output = renderer.render_markdown("**`a`** ***`b`*** *`c`* `d`");
+        let color = renderer.color_theme.inline_code;
+        let a = "`a`".with(color).bold();
+        let b = "`b`".with(color).bold().italic();
+        let c = "`c`".with(color).italic();
+        let d = "`d`".with(color);
+        assert_eq!(output, format!("{a} {b} {c} {d}"));
+    }
+
+    #[test]
+    fn streamed_strikethrough_composes_with_strong_text() {
+        use crossterm::style::Stylize;
+
+        let renderer = TerminalRenderer::new();
+        let mut stream = MarkdownStreamState::default();
+        assert!(stream.push(&renderer, "~~**old").is_none());
+        let output = stream.push(&renderer, "**~~\n\n").unwrap();
+        let expected = "old".bold().crossed_out().with(renderer.color_theme.strong);
+        assert_eq!(output, expected.to_string());
+    }
+
+    #[test]
     fn renders_links_as_colored_markdown_labels() {
         let terminal_renderer = TerminalRenderer::new();
         let markdown_output =
@@ -1066,6 +1231,18 @@ mod tests {
 
         assert!(plain_text.contains("[Claw](https://example.com/docs)"));
         assert!(markdown_output.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn blockquote_link_label_preserves_soft_break() {
+        let output = TerminalRenderer::new().render_markdown("> See [first\n> second](url) now.");
+        assert_eq!(strip_ansi(&output), "│ See [first\n│ second](url) now.");
+    }
+
+    #[test]
+    fn nested_blockquote_link_label_preserves_hard_break() {
+        let output = TerminalRenderer::new().render_markdown(">> [first  \n>> second](url)");
+        assert_eq!(strip_ansi(&output), "│ │ [first\n│ │ second](url)");
     }
 
     #[test]
@@ -1082,6 +1259,16 @@ mod tests {
     }
 
     #[test]
+    fn fence_metadata_preserves_language_highlighting_and_title() {
+        let renderer = TerminalRenderer::new();
+        let rust = renderer.render_markdown("```rust\nfn main() {}\n```");
+        let annotated = renderer.render_markdown("```rust title=main.rs\nfn main() {}\n```");
+
+        assert!(strip_ansi(&annotated).starts_with("╭─ rust title=main.rs\n"));
+        assert_eq!(annotated.lines().nth(1), rust.lines().nth(1));
+    }
+
+    #[test]
     fn renders_ordered_and_nested_lists() {
         let terminal_renderer = TerminalRenderer::new();
         let markdown_output =
@@ -1095,6 +1282,48 @@ mod tests {
     }
 
     #[test]
+    fn loose_parent_keeps_spacing_after_tight_children() {
+        let output =
+            TerminalRenderer::new().render_markdown("- parent\n  - child\n  - sibling\n\n- next");
+        assert_eq!(
+            strip_ansi(&output),
+            "• parent\n\n  • child\n  • sibling\n\n• next"
+        );
+    }
+
+    #[test]
+    fn tight_nested_lists_resume_without_extra_blank_lines() {
+        let output = TerminalRenderer::new()
+            .render_markdown("1. parent\n   - child\n     - leaf\n   - sibling\n2. next\n\nAfter");
+        assert_eq!(
+            strip_ansi(&output),
+            "1. parent\n  • child\n    • leaf\n  • sibling\n2. next\n\nAfter"
+        );
+    }
+
+    #[test]
+    fn headings_with_trailing_newlines_do_not_expand_block_spacing() {
+        let output = TerminalRenderer::new().render_markdown("# First&#10;\n\nBody\n\n##\n\nAfter");
+        assert_eq!(strip_ansi(&output), "First\n\nBody\n\nAfter");
+    }
+
+    #[test]
+    fn headings_reuse_existing_block_separators() {
+        let output = TerminalRenderer::new().render_markdown("> note\n\n# First\n\n## Second");
+        assert_eq!(strip_ansi(&output), "│ note\n\nFirst\n\nSecond");
+    }
+
+    #[test]
+    fn nested_blockquotes_resume_without_extra_blank_lines() {
+        let output =
+            TerminalRenderer::new().render_markdown("> outer\n> > nested\n>\n> resumed\n\nAfter");
+        assert_eq!(
+            strip_ansi(&output),
+            "│ outer\n\n│ │ nested\n\n│ resumed\n\nAfter"
+        );
+    }
+
+    #[test]
     fn preserves_blockquote_marker_across_soft_and_hard_breaks() {
         let output = TerminalRenderer::new()
             .render_markdown("> first\n> second  \n> third\n\noutside\nplain");
@@ -1105,6 +1334,181 @@ mod tests {
                 .filter(|line| !line.is_empty())
                 .collect::<Vec<_>>(),
             ["│ first", "│ second", "│ third", "outside", "plain"]
+        );
+    }
+
+    #[test]
+    fn blockquote_entity_newline_preserves_depth() {
+        let output = TerminalRenderer::new().render_markdown(">> **first&#10;second**");
+        assert_eq!(strip_ansi(&output), "│ │ first\n│ │ second");
+    }
+
+    #[test]
+    fn blockquote_entity_newline_in_link_has_one_marker() {
+        let output = TerminalRenderer::new().render_markdown("> [first&NewLine;second](url)");
+        assert_eq!(strip_ansi(&output), "│ [first\n│ second](url)");
+    }
+
+    #[test]
+    fn blockquote_heading_and_following_paragraph_keep_depth() {
+        let output = TerminalRenderer::new().render_markdown(">> # Title\n>> body");
+        assert_eq!(strip_ansi(&output).trim(), "│ │ Title\n\n│ │ body");
+    }
+
+    #[test]
+    fn blockquote_lists_prefix_each_item_once() {
+        let renderer = TerminalRenderer::new();
+        let tight = renderer.render_markdown("> - first\n> - second");
+        assert_eq!(strip_ansi(&tight).trim(), "│ • first\n│ • second");
+
+        let loose = renderer.render_markdown(">> 1. first\n>>\n>> 2. second");
+        assert_eq!(strip_ansi(&loose), "│ │ 1. first\n\n│ │ 2. second");
+    }
+
+    #[test]
+    fn blockquote_tight_definition_list_preserves_depth() {
+        let output = TerminalRenderer::new().render_markdown("> term\n> : definition");
+        assert_eq!(strip_ansi(&output), "│ term\n│ definition");
+    }
+
+    #[test]
+    fn nested_blockquote_tight_definition_list_preserves_depth() {
+        let output = TerminalRenderer::new().render_markdown(">> term\n>> : definition");
+        assert_eq!(strip_ansi(&output), "│ │ term\n│ │ definition");
+    }
+
+    #[test]
+    fn blockquote_definition_with_nested_quote_has_no_marker_only_line() {
+        let output = TerminalRenderer::new().render_markdown("> term\n> : > inner");
+        assert_eq!(strip_ansi(&output), "│ term\n│ │ inner");
+    }
+
+    #[test]
+    fn blockquote_html_prefixes_block_lines_but_not_inline_tags() {
+        let renderer = TerminalRenderer::new();
+        let output = renderer.render_markdown(">> <div>\n>> text\n>> </div>");
+        assert_eq!(strip_ansi(&output), "│ │ <div>\n│ │ text\n│ │ </div>");
+        assert_eq!(
+            strip_ansi(&renderer.render_markdown("> a <b>word</b>")),
+            "│ a <b>word</b>"
+        );
+    }
+
+    #[test]
+    fn blockquote_multiline_inline_html_preserves_depth() {
+        let output = TerminalRenderer::new()
+            .render_markdown(">> before <span\n>> title='x'>text</span> after");
+        assert_eq!(
+            strip_ansi(&output),
+            "│ │ before <span\n│ │ title='x'>text</span> after"
+        );
+    }
+
+    #[test]
+    fn blockquote_multiline_inline_html_in_link_has_one_marker() {
+        let output =
+            TerminalRenderer::new().render_markdown("> [a <span\n> title='x'>b</span>](url)");
+        assert_eq!(
+            strip_ansi(&output),
+            "│ [a <span\n│ title='x'>b</span>](url)"
+        );
+    }
+
+    #[test]
+    fn blockquote_multiline_math_preserves_depth() {
+        let renderer = TerminalRenderer::new();
+        let display = renderer.render_markdown(">> $$a +\n>> b$$");
+        assert_eq!(strip_ansi(&display), "│ │ a +\n│ │ b");
+        let inline = renderer.render_markdown("> sum $a +\n> b$ here");
+        assert_eq!(strip_ansi(&inline), "│ sum a +\n│ b here");
+    }
+
+    #[test]
+    fn blockquote_multiline_math_in_link_has_one_marker() {
+        let output = TerminalRenderer::new().render_markdown("> [sum $a +\n> b$](url)");
+        assert_eq!(strip_ansi(&output), "│ [sum a +\n│ b](url)");
+    }
+
+    #[test]
+    fn blockquote_rules_follow_depth() {
+        let renderer = TerminalRenderer::new();
+        assert_eq!(strip_ansi(&renderer.render_markdown("> ---")), "│ ---");
+        assert_eq!(strip_ansi(&renderer.render_markdown(">> ***")), "│ │ ---");
+    }
+
+    #[test]
+    fn code_frame_footer_starts_a_new_line_at_eof() {
+        let renderer = TerminalRenderer::new();
+        for markdown in ["```\nlast", "```\nlast\n", "```\nlast\n```"] {
+            let output = renderer.render_markdown(markdown);
+            assert_eq!(strip_ansi(&output), "╭─ code\nlast\n╰─");
+        }
+    }
+
+    #[test]
+    fn quoted_code_frame_footer_keeps_depth_at_eof() {
+        let output = TerminalRenderer::new().render_markdown(">> ```\n>> last");
+        assert_eq!(strip_ansi(&output), "│ │ ╭─ code\n│ │ last\n│ │ ╰─");
+    }
+
+    #[test]
+    fn blockquote_code_prefixes_frame_and_body() {
+        let output = TerminalRenderer::new().render_markdown(">> ```\n>> a\n>> b\n>> ```");
+        assert_eq!(strip_ansi(&output), "│ │ ╭─ code\n│ │ a\n│ │ b\n│ │ ╰─");
+    }
+
+    #[test]
+    fn blockquote_table_prefixes_header_separator_and_rows() {
+        let output = TerminalRenderer::new().render_markdown(">> | x |\n>> |---|\n>> | y |");
+        assert_eq!(strip_ansi(&output), "│ │ │ x │\n│ │ │───│\n│ │ │ y │");
+    }
+
+    #[test]
+    fn blockquote_table_link_continuation_gets_quote_depth_once() {
+        let output = TerminalRenderer::new()
+            .render_markdown(">> | x |\n>> |---|\n>> | [first&#10;second](url) |");
+        let plain = strip_ansi(&output);
+        assert!(
+            plain.ends_with("│ │ │ [first       │\n│ │ │ second](url) │"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn aligns_multiline_table_headers_and_uneven_cells() {
+        let output = TerminalRenderer::new().render_markdown(
+            "| A&#10;字 | B |\n| --- | ---: |\n| x | 12&#10;3 |\n| ab&#10;c | 4 |",
+        );
+        assert_eq!(
+            strip_ansi(&output),
+            "│ A  │  B │\n│ 字 │    │\n│────┼────│\n│ x  │ 12 │\n│    │  3 │\n│ ab │  4 │\n│ c  │    │"
+        );
+    }
+
+    #[test]
+    fn directly_nested_blockquote_has_no_marker_only_line() {
+        let output = TerminalRenderer::new().render_markdown(">> inner");
+        assert_eq!(strip_ansi(&output).trim(), "│ │ inner");
+    }
+
+    #[test]
+    fn preserves_nested_blockquote_depth() {
+        let output = TerminalRenderer::new()
+            .render_markdown("> outer\n> > inner\n> > next\n> >\n> > more\n>\n> back\n\noutside");
+        let plain = strip_ansi(&output);
+        assert_eq!(
+            plain
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>(),
+            [
+                "│ outer",
+                "│ │ inner",
+                "│ │ next",
+                "│ │ more",
+                "│ back",
+                "outside"
+            ]
         );
     }
 
@@ -1144,6 +1548,16 @@ mod tests {
         assert_eq!(
             strip_ansi(&output).trim(),
             "│ A    │  B   │    C │\n│──────┼──────┼──────│\n│ word │ wide │ 東京 │\n│ x    │  字  │    7 │"
+        );
+    }
+
+    #[test]
+    fn table_tabs_do_not_move_borders_to_terminal_tab_stops() {
+        let output = TerminalRenderer::new()
+            .render_markdown("| A | B |\n| --- | ---: |\n| a\tb | 1 |\n| abc | 22 |");
+        assert_eq!(
+            strip_ansi(&output),
+            "│ A   │  B │\n│─────┼────│\n│ a b │  1 │\n│ abc │ 22 │"
         );
     }
 
@@ -1264,6 +1678,19 @@ mod tests {
 
         let output = String::from_utf8_lossy(&out);
         assert!(output.contains("Working"));
+    }
+
+    #[test]
+    fn streamed_paragraphs_match_one_shot_rendering() {
+        let renderer = TerminalRenderer::new();
+        let mut state = MarkdownStreamState::default();
+        let mut output = state.push(&renderer, "First.\n\n").unwrap();
+        output.push_str(&state.push(&renderer, "**Second.**\n\nLast.").unwrap());
+        output.push_str(&state.flush(&renderer).unwrap());
+        assert_eq!(
+            output,
+            renderer.render_markdown("First.\n\n**Second.**\n\nLast.")
+        );
     }
 
     #[test]
