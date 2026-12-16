@@ -5,6 +5,78 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.94] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown definition lists now stay inside streamed Markdown lists in terminal output (#3641)
+
+## [0.1.93] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown block-tag HTML blocks are now kept literal in terminal output (#3639)
+
+## [0.1.92] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown definition lists now stay together in terminal output (#3637)
+
+## [0.1.91] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown lists now honor CommonMark wide list padding in terminal output (#3635)
+
+## [0.1.90] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown lists now honor tab indentation in terminal output (#3633)
+
+## [0.1.89] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown link reference definitions are now preserved in terminal output (#3631)
+
+## [0.1.88] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown lists now stay nested across blank lines in terminal output (#3629)
+
+## [0.1.87] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown definition lists are now separated from following blocks in terminal output (#3627)
+
+## [0.1.86] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown HTML block content is now kept literal in terminal output (#3625)
+
+## [0.1.85] - 2026-12-16
+
+### Fixed
+
+- Streamed nested Markdown fences now stay together in terminal output (#3623)
+
+## [0.1.84] - 2026-12-16
+
+### Fixed
+
+- Streamed terminal output now upgrades every enclosing Markdown fence (#3621)
+
+## [0.1.83] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown no longer emits trailing blank lines in terminal output (#3619)
+
 ## [0.1.82] - 2026-12-16
 
 ### Fixed
