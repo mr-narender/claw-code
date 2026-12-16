@@ -5,6 +5,60 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.82] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown HTML comments now stay hidden across blank lines in terminal output (#3617)
+
+## [0.1.81] - 2026-12-15
+
+### Fixed
+
+- Multiline Markdown HTML comments are no longer rendered in terminal output (#3615)
+
+## [0.1.80] - 2026-12-15
+
+### Fixed
+
+- Terminal output now preserves the blank line after Markdown HTML blocks (#3613)
+
+## [0.1.79] - 2026-12-15
+
+### Fixed
+
+- Literal Markdown punctuation is now preserved in terminal output (#3611)
+
+## [0.1.78] - 2026-12-15
+
+### Fixed
+
+- Markdown HTML comments are no longer rendered in terminal output (#3609)
+
+## [0.1.77] - 2026-12-15
+
+### Fixed
+
+- Markdown image alt text is no longer rendered in terminal output (#3607)
+
+## [0.1.76] - 2026-12-15
+
+### Fixed
+
+- Terminal output now preserves the blank line after Markdown horizontal rules (#3605)
+
+## [0.1.75] - 2026-12-15
+
+### Fixed
+
+- Markdown link styles are now preserved across inline spans in terminal output (#3603)
+
+## [0.1.74] - 2026-12-15
+
+### Fixed
+
+- Streamed Markdown now keeps indented code blocks intact across chunk boundaries in terminal output (#3601)
+
 ## [0.1.73] - 2026-12-14
 
 ### Fixed

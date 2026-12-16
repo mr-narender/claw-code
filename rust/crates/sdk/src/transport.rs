@@ -19,7 +19,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::{SdkError, SdkErrorCode, SdkResult, SdkSentRecord};
-use crate::frame::{SdkFrame, MAX_FRAME_BYTES, PROTOCOL_VERSION};
+use crate::frame::{FrameType, SdkFrame, MAX_FRAME_BYTES, PROTOCOL_VERSION};
 
 const MAX_SENT_RECORDS: usize = 256;
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -154,6 +154,7 @@ impl SentRecordStore {
 
 struct RequestMessage {
     id: Uuid,
+    expected_response: FrameType,
     operation: Option<String>,
     serialized: String,
     deadline: Instant,
@@ -169,6 +170,7 @@ enum ClientCommand {
 }
 
 struct PendingRequest {
+    expected_response: FrameType,
     response_tx: oneshot::Sender<SdkResult<SdkFrame>>,
     sent_record: SdkSentRecord,
 }
@@ -247,7 +249,7 @@ impl SdkClient {
             .await
     }
 
-    /// Send a typed frame, replacing its `id` with a fresh UUID for correlation.
+    /// Send a request frame, correlating by fresh UUID and matching response type.
     pub async fn request_frame(&self, frame: SdkFrame) -> SdkResult<SdkFrame> {
         self.request_frame_with_timeout(frame, self.config.request_timeout)
             .await
@@ -269,12 +271,23 @@ impl SdkClient {
         frame.set_id(id);
         let operation = frame.operation();
         let serialized = self.config.serialize_outgoing(&frame)?;
+        let expected_response = match frame.frame_type()? {
+            FrameType::BrokerRequest => FrameType::BrokerResponse,
+            FrameType::QueryRequest => FrameType::QueryResponse,
+            FrameType::ControlRequest => FrameType::ControlResponse,
+            FrameType::EventReplay => FrameType::EventReplayResult,
+            FrameType::SessionActivate => FrameType::SessionActivateResult,
+            _ => return Err(SdkError::frame_error("expected a request frame")),
+        };
 
-        let deadline = Instant::now() + request_timeout;
+        let deadline = Instant::now()
+            .checked_add(request_timeout)
+            .ok_or_else(|| SdkError::invalid_input("SDK request timeout is too large"))?;
         let (response_tx, response_rx) = oneshot::channel();
         self.command_tx
             .send(ClientCommand::Request(RequestMessage {
                 id,
+                expected_response,
                 operation,
                 serialized,
                 deadline,
@@ -400,7 +413,9 @@ fn authenticated_url(config: &SdkClientConfig) -> SdkResult<Url> {
 
 async fn connect_with_retry(config: &SdkClientConfig) -> SdkResult<ConnectedSocket> {
     let hello = config.serialize_outgoing(&SdkFrame::client_hello(&config.capabilities))?;
-    let deadline = Instant::now() + config.reconnect_deadline;
+    let deadline = Instant::now()
+        .checked_add(config.reconnect_deadline)
+        .ok_or_else(|| SdkError::invalid_input("SDK reconnect deadline is too large"))?;
     let mut last_error = None;
 
     for attempt in 0..=config.reconnect_attempts {
@@ -441,11 +456,14 @@ async fn connect_with_retry(config: &SdkClientConfig) -> SdkResult<ConnectedSock
 }
 
 fn reconnect_delay(config: &SdkClientConfig, attempt: u32) -> Duration {
-    let multiplier = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
-    config
-        .reconnect_initial_backoff
-        .saturating_mul(multiplier)
-        .min(config.reconnect_max_backoff)
+    let mut delay = config.reconnect_initial_backoff;
+    for _ in 0..attempt {
+        if delay.is_zero() || delay >= config.reconnect_max_backoff {
+            break;
+        }
+        delay = delay.saturating_mul(2);
+    }
+    delay.min(config.reconnect_max_backoff)
 }
 
 async fn connect_once(config: &SdkClientConfig, hello: &str) -> SdkResult<ConnectedSocket> {
@@ -461,11 +479,11 @@ async fn connect_once(config: &SdkClientConfig, hello: &str) -> SdkResult<Connec
             SdkError::connection_error(format!("client hello send failed: {error}"))
         })?;
 
-    let handshake_deadline = Instant::now() + config.connect_timeout;
+    // The connection attempt timeout already covers the hello exchange.
     loop {
-        let message = timeout_at(handshake_deadline, socket.next())
+        let message = socket
+            .next()
             .await
-            .map_err(|_| SdkError::timeout("SDK server hello handshake timed out"))?
             .ok_or_else(|| SdkError::connection_error("WebSocket closed before server hello"))?
             .map_err(|error| {
                 SdkError::connection_error(format!("WebSocket failed before server hello: {error}"))
@@ -481,26 +499,7 @@ async fn connect_once(config: &SdkClientConfig, hello: &str) -> SdkResult<Connec
                 }
                 let frame = SdkFrame::from_json(&text)?;
                 if frame.is_server_hello() {
-                    if let Some(version) = frame.data.get("protocolVersion") {
-                        let version = version.as_u64().ok_or_else(|| {
-                            SdkError::new(
-                                SdkErrorCode::ProtocolError,
-                                "server protocolVersion must be an unsigned integer",
-                            )
-                        })?;
-                        if version != u64::from(PROTOCOL_VERSION) {
-                            return Err(SdkError::new(
-                                SdkErrorCode::ProtocolError,
-                                format!(
-                                    "server protocol version {version} does not match {PROTOCOL_VERSION}"
-                                ),
-                            ));
-                        }
-                    }
-                    let connection_id = frame
-                        .connection_id()
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_owned);
+                    let connection_id = validated_hello_connection_id(&frame)?.map(str::to_owned);
                     return Ok(ConnectedSocket {
                         socket,
                         connection_id,
@@ -698,6 +697,7 @@ async fn send_request(
     pending_requests.insert(
         request.id,
         PendingRequest {
+            expected_response: request.expected_response,
             response_tx: request.response_tx,
             sent_record: sent_record.clone(),
         },
@@ -749,6 +749,24 @@ fn cancel_request(
         .get(id)
 }
 
+fn validated_hello_connection_id(frame: &SdkFrame) -> SdkResult<Option<&str>> {
+    if let Some(version) = frame.data.get("protocolVersion") {
+        let version = version.as_u64().ok_or_else(|| {
+            SdkError::new(
+                SdkErrorCode::ProtocolError,
+                "server protocolVersion must be an unsigned integer",
+            )
+        })?;
+        if version != u64::from(PROTOCOL_VERSION) {
+            return Err(SdkError::new(
+                SdkErrorCode::ProtocolError,
+                format!("server protocol version {version} does not match {PROTOCOL_VERSION}"),
+            ));
+        }
+    }
+    Ok(frame.connection_id().filter(|id| !id.is_empty()))
+}
+
 async fn handle_server_text(
     text: &str,
     pending_requests: &mut HashMap<Uuid, PendingRequest>,
@@ -763,11 +781,17 @@ async fn handle_server_text(
         }
     };
     if frame.is_server_hello() {
-        if let Some(id) = frame.connection_id().filter(|id| !id.is_empty()) {
-            *connection_id.write().await = Some(id.to_string());
+        match validated_hello_connection_id(&frame) {
+            Ok(Some(id)) => *connection_id.write().await = Some(id.to_owned()),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "ignoring invalid SDK server hello"),
         }
         return;
     }
+
+    let Ok(response_type) = frame.frame_type() else {
+        return;
+    };
 
     let id = match frame.response_id() {
         Ok(Some(id)) => id,
@@ -777,20 +801,32 @@ async fn handle_server_text(
             return;
         }
     };
-    if let Some(pending) = pending_requests.remove(&id) {
+    if let std::collections::hash_map::Entry::Occupied(entry) = pending_requests.entry(id) {
+        if entry.get().expected_response != response_type {
+            return;
+        }
+        let pending = entry.remove();
         sent_records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
-        let result = if frame.data.get("ok") == Some(&Value::Bool(false))
-            || frame.data.get("status").and_then(Value::as_str) == Some("error")
-        {
-            Err(error_from_response(&frame))
-        } else if frame.data.contains_key("ok") {
-            frame.ok().map(|_| frame)
-        } else {
-            Ok(frame)
-        };
+        let status = frame.data.get("status");
+        let broker = response_type == FrameType::BrokerResponse;
+        let status_text = status
+            .and_then(Value::as_str)
+            .map(|s| if broker { s.trim() } else { s });
+        let result =
+            if frame.data.get("ok") == Some(&Value::Bool(false)) || status_text == Some("error") {
+                Err(error_from_response(&frame))
+            } else if broker && status.is_some() && status_text.is_none_or(str::is_empty) {
+                Err(SdkError::frame_error("invalid 'status' field"))
+            } else if frame.data.contains_key("ok") {
+                frame.ok().map(|_| frame)
+            } else if broker && status.is_none() && frame.data.contains_key("error") {
+                Err(error_from_response(&frame))
+            } else {
+                Ok(frame)
+            };
         let _ = pending.response_tx.send(result);
     }
 }
@@ -888,6 +924,19 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_delay_keeps_doubling_past_the_u32_multiplier_limit() {
+        let mut config = test_config("ws://localhost".to_string());
+        config.reconnect_initial_backoff = Duration::from_nanos(1);
+        config.reconnect_max_backoff = Duration::from_secs(10);
+        assert_eq!(reconnect_delay(&config, 32), Duration::from_nanos(1 << 32));
+        assert_eq!(reconnect_delay(&config, 33), Duration::from_nanos(1 << 33));
+        assert_eq!(reconnect_delay(&config, u32::MAX), Duration::from_secs(10));
+
+        config.reconnect_initial_backoff = Duration::ZERO;
+        assert_eq!(reconnect_delay(&config, u32::MAX), Duration::ZERO);
+    }
+
+    #[test]
     fn config_defaults_use_ten_second_timeout_and_bounded_backoff() {
         let config = SdkClientConfig::default();
         assert_eq!(config.request_timeout, Duration::from_secs(10));
@@ -944,6 +993,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn follow_up_hello_checks_version_before_updating_connection_id() {
+        let mut pending = HashMap::new();
+        let records = Arc::new(Mutex::new(SentRecordStore::new()));
+        let id = Arc::new(RwLock::new(Some("initial".to_string())));
+        for (version, expected) in [
+            (json!("3"), "initial"),
+            (json!(4), "initial"),
+            (json!(PROTOCOL_VERSION), "updated"),
+        ] {
+            let hello = json!({
+                "type": "broker_hello",
+                "connectionId": "updated",
+                "protocolVersion": version,
+            });
+            handle_server_text(&hello.to_string(), &mut pending, &records, &id).await;
+            assert_eq!(id.read().await.as_deref(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn handshake_rejects_invalid_or_incompatible_protocol_versions() {
         for version in [json!(-1), json!(3.5), json!("3"), Value::Null, json!(4)] {
             let (listener, url) = test_server().await;
@@ -991,18 +1060,126 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_ok_never_completes_a_request_successfully() {
+    async fn unrelated_frames_do_not_consume_pending_response() {
         let (listener, url) = test_server().await;
-        let invalid = [json!("false"), Value::Null, json!(1)];
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            complete_hello(&mut socket, "echo").await;
+            let request = read_frame(&mut socket).await;
+            let id = request.id().unwrap().unwrap();
+            socket
+                .send(Message::Text(request.to_json().unwrap()))
+                .await
+                .unwrap();
+            for frame in [
+                json!({"type":"progress", "requestId":id, "result":"partial"}),
+                json!({"id":id, "ok":true}),
+                json!({"type":null, "id":id}),
+                json!({"type":"query_response", "id":id, "result":"wrong family"}),
+            ] {
+                socket.send(Message::Text(frame.to_string())).await.unwrap();
+            }
+            send_response(&mut socket, id, json!("actual")).await;
+        });
+        let client = SdkClient::connect(test_config(url)).await.unwrap();
+        let response = client.request("session.get", json!({})).await.unwrap();
+        assert_eq!(response.result(), Some(json!("actual")));
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn typed_requests_ignore_broker_responses_with_matching_ids() {
+        let (listener, url) = test_server().await;
+        let pairs = [
+            ("query_request", "query_response"),
+            ("control_request", "control_response"),
+            ("event_replay", "event_replay_result"),
+            ("session_activate", "session_activate_result"),
+        ];
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            complete_hello(&mut socket, "typed").await;
+            for (_, reply) in pairs {
+                let id = read_frame(&mut socket).await.id().unwrap().unwrap();
+                send_response(&mut socket, id, json!("wrong family")).await;
+                let response = json!({"type":reply, "id":id});
+                socket
+                    .send(Message::Text(response.to_string()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = SdkClient::connect(test_config(url)).await.unwrap();
+        for (kind, reply) in pairs {
+            let frame = serde_json::from_value(json!({"type":kind})).unwrap();
+            let response = client.request_frame(frame).await.unwrap();
+            assert_eq!(response.data["type"], reply);
+        }
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn broker_results_accept_omitted_or_explicit_success_flags() {
+        let (listener, url) = test_server().await;
+        let cases = [
+            json!({}),
+            json!({"status":"ok","error":null}),
+            json!({"ok":true,"error":null}),
+            json!({"ok":true,"status":"ok"}),
+        ];
+        let count = cases.len();
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            complete_hello(&mut socket, "results").await;
+            for mut response in cases {
+                let request = read_frame(&mut socket).await;
+                response["type"] = json!("broker_response");
+                response["id"] = request.data["id"].clone();
+                response["result"] = json!("found");
+                socket
+                    .send(Message::Text(response.to_string()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = SdkClient::connect(test_config(url)).await.unwrap();
+        for _ in 0..count {
+            let response = client.request("session.get", json!({})).await.unwrap();
+            assert_eq!(response.result(), Some(json!("found")));
+        }
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_broker_fields_never_complete_a_request_successfully() {
+        let (listener, url) = test_server().await;
+        let error = json!({"code":"not_found","message":"missing"});
+        let invalid = [
+            json!({"ok":"false"}),
+            json!({"ok":null}),
+            json!({"ok":1}),
+            json!({"ok":true,"status":false}),
+            json!({"ok":true,"status":null}),
+            json!({"status":"","error":error}),
+            json!({"ok":true,"status":" \t"}),
+            json!({"status":null,"error":error}),
+            json!({"status":false,"error":error}),
+            json!({"error":null}),
+            json!({"error":"missing"}),
+            json!({"error":[]}),
+            json!({"error":{"code":"not_found"}}),
+        ];
         let count = invalid.len();
         let server = tokio::spawn(async move {
             let mut socket = accept(&listener).await;
-            complete_hello(&mut socket, "invalid-ok").await;
-            for ok in invalid {
+            complete_hello(&mut socket, "invalid-fields").await;
+            for mut response in invalid {
                 let request = read_frame(&mut socket).await;
-                let response = json!({
-                    "type": "broker_response", "id": request.data["id"], "ok": ok
-                });
+                response["type"] = json!("broker_response");
+                response["id"] = request.data["id"].clone();
                 socket
                     .send(Message::Text(response.to_string()))
                     .await
@@ -1056,27 +1233,38 @@ mod tests {
     #[tokio::test]
     async fn broker_errors_are_returned_with_typed_codes() {
         let (listener, url) = test_server().await;
+        let cases = [
+            json!({"ok":false}),
+            json!({"status":"error"}),
+            json!({"status":" error\t"}),
+            json!({"ok":true,"status":" error "}),
+            json!({}),
+        ];
+        let count = cases.len();
         let server = tokio::spawn(async move {
             let mut socket = accept(&listener).await;
             complete_hello(&mut socket, "errors").await;
-            let request = read_frame(&mut socket).await;
-            let id = request.id().unwrap().unwrap();
-            socket
-                .send(Message::Text(
-                    json!({"type":"broker_response", "id":id, "ok":false, "error":{"code":"not_found", "message":"missing"}})
-                        .to_string(),
-                ))
-                .await
-                .unwrap();
+            for mut response in cases {
+                let request = read_frame(&mut socket).await;
+                response["type"] = json!("broker_response");
+                response["id"] = request.data["id"].clone();
+                response["error"] = json!({"code":"not_found", "message":"missing"});
+                socket
+                    .send(Message::Text(response.to_string()))
+                    .await
+                    .unwrap();
+            }
         });
         let client = SdkClient::connect(test_config(url)).await.unwrap();
-        let error = client
-            .request("session.missing", json!({}))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, SdkErrorCode::NotFound);
-        assert_eq!(error.message, "missing");
-        assert!(error.sent_record.is_none());
+        for _ in 0..count {
+            let error = client
+                .request("session.missing", json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, SdkErrorCode::NotFound);
+            assert_eq!(error.message, "missing");
+            assert!(error.sent_record.is_none());
+        }
         client.close().await.unwrap();
         server.await.unwrap();
     }
@@ -1231,6 +1419,35 @@ mod tests {
         config.reconnect_attempts = 0;
         let error = SdkClient::connect(config).await.unwrap_err();
         assert_eq!(error.code, SdkErrorCode::ReconnectExhausted);
+    }
+
+    #[tokio::test]
+    async fn overflowing_reconnect_deadline_returns_invalid_input() {
+        let mut config = test_config("ws://localhost".to_string());
+        config.reconnect_deadline = Duration::MAX;
+        let error = SdkClient::connect(config).await.unwrap_err();
+        assert_eq!(error.code, SdkErrorCode::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn overflowing_request_timeout_is_rejected_before_dispatch() {
+        let (listener, url) = test_server().await;
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            complete_hello(&mut socket, "overflow").await;
+            assert_no_text_frame(&mut socket).await;
+        });
+        let mut config = test_config(url);
+        config.connect_timeout = Duration::MAX;
+        let client = SdkClient::connect(config).await.unwrap();
+        let error = client
+            .request_with_timeout("too.long", json!({}), Duration::MAX)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, SdkErrorCode::InvalidInput);
+        assert!(client.uncertain_sends().is_empty());
+        client.close().await.unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]

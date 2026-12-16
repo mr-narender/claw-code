@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 
@@ -167,6 +168,7 @@ struct RenderState {
     strikethrough: usize,
     heading_level: Option<u8>,
     quote: usize,
+    image_depth: usize,
     list_stack: Vec<ListState>,
     link_stack: Vec<LinkState>,
     table: Option<TableState>,
@@ -175,7 +177,22 @@ struct RenderState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LinkState {
     destination: String,
+    pieces: Vec<LinkPiece>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkPiece {
     text: String,
+    style: Option<InlineSpanStyle>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InlineSpanStyle {
+    strong: bool,
+    emphasis: bool,
+    strikethrough: bool,
+    heading_level: Option<u8>,
+    inline_code: bool,
 }
 
 impl RenderState {
@@ -216,17 +233,42 @@ impl RenderState {
         format!("{style}")
     }
 
+    fn inline_span_style(&self, inline_code: bool) -> InlineSpanStyle {
+        InlineSpanStyle {
+            strong: self.strong > 0,
+            emphasis: self.emphasis > 0,
+            strikethrough: self.strikethrough > 0,
+            heading_level: self.heading_level,
+            inline_code,
+        }
+    }
+
+    fn push_link_piece(&mut self, text: &str, style: Option<InlineSpanStyle>) -> bool {
+        let Some(link) = self.link_stack.last_mut() else {
+            return false;
+        };
+        link.pieces.push(LinkPiece {
+            text: text.to_string(),
+            style,
+        });
+        true
+    }
+
     fn append_raw(&mut self, output: &mut String, text: &str) {
-        if let Some(link) = self.link_stack.last_mut() {
-            link.text.push_str(text);
-        } else if let Some(table) = self.table.as_mut() {
-            table.current_cell.push_str(text);
-        } else {
-            output.push_str(text);
+        if !self.push_link_piece(text, None) {
+            if let Some(table) = self.table.as_mut() {
+                table.current_cell.push_str(text);
+            } else {
+                output.push_str(text);
+            }
         }
     }
 
     fn append_styled(&mut self, output: &mut String, text: &str, theme: &ColorTheme) {
+        let style = self.inline_span_style(false);
+        if self.push_link_piece(text, Some(style)) {
+            return;
+        }
         let styled = self.style_text(text, theme);
         self.append_raw(output, &styled);
     }
@@ -274,7 +316,24 @@ impl TerminalRenderer {
         let mut code_buffer = String::new();
         let mut in_code_block = false;
 
-        for event in Parser::new_ext(&normalized, Options::all()) {
+        // Preserve literal ASCII punctuation in prose, including CLI flags.
+        let options = Options::all() & !Options::ENABLE_SMART_PUNCTUATION;
+        let mut events = Parser::new_ext(&normalized, options).peekable();
+        while let Some(event) = events.next() {
+            let event = match event {
+                Event::Html(html) => {
+                    // pulldown-cmark emits multiline HTML blocks line-by-line;
+                    // coalesce them so comments spanning lines are stripped.
+                    let mut combined = String::from(html);
+                    while matches!(events.peek(), Some(Event::Html(_))) {
+                        if let Some(Event::Html(next)) = events.next() {
+                            combined.push_str(&next);
+                        }
+                    }
+                    Event::Html(combined.into())
+                }
+                other => other,
+            };
             self.render_event(
                 event,
                 &mut state,
@@ -328,20 +387,29 @@ impl TerminalRenderer {
     ) {
         // Tight definitions can start with inline content instead of a paragraph.
         // Wait for content: a definition may instead contain another block quote.
+        if state.image_depth > 0 {
+            match event {
+                Event::Start(Tag::Image { .. }) => state.image_depth += 1,
+                Event::End(TagEnd::Image) => state.image_depth -= 1,
+                _ => {}
+            }
+            return;
+        }
+        let starts_inline_content = match &event {
+            Event::Text(_)
+            | Event::Code(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_)
+            | Event::FootnoteReference(_)
+            | Event::Start(Tag::Link { .. } | Tag::Image { .. }) => true,
+            Event::InlineHtml(text) => !strip_html_comments(text).trim().is_empty(),
+            _ => false,
+        };
         if state.quote > 0
             && !*in_code_block
             && state.table.is_none()
             && (output.is_empty() || output.ends_with('\n'))
-            && matches!(
-                event,
-                Event::Text(_)
-                    | Event::Code(_)
-                    | Event::InlineHtml(_)
-                    | Event::InlineMath(_)
-                    | Event::DisplayMath(_)
-                    | Event::FootnoteReference(_)
-                    | Event::Start(Tag::Link { .. } | Tag::Image { .. })
-            )
+            && starts_inline_content
         {
             self.write_quote_markers(output, state.quote);
         }
@@ -435,36 +503,45 @@ impl TerminalRenderer {
             }
             Event::Code(code) => {
                 let span = format!("`{code}`");
-                let styled = state.inline_style(&span).with(self.color_theme.inline_code);
-                state.append_raw(output, &styled.to_string());
+                let style = state.inline_span_style(true);
+                if !state.push_link_piece(&span, Some(style)) {
+                    let styled = state.inline_style(&span).with(self.color_theme.inline_code);
+                    state.append_raw(output, &styled.to_string());
+                }
             }
             Event::Rule => {
                 Self::ensure_newlines(output, 1);
                 self.write_quote_markers(output, state.quote);
-                output.push_str("---\n");
+                output.push_str("---\n\n");
             }
             Event::Text(text) => {
                 self.push_text(text.as_ref(), state, output, code_buffer, *in_code_block);
             }
-            Event::Html(html) => self.write_block_lines(output, &html, state.quote),
-            Event::InlineHtml(text) | Event::InlineMath(text) | Event::DisplayMath(text) => {
-                for line in text.split_inclusive('\n') {
-                    // Keep resets before newlines so quote markers stay outside the style.
-                    let content = line.strip_suffix('\n').unwrap_or(line);
-                    let mut styled = state.inline_style(content).to_string();
-                    if line.ends_with('\n') {
-                        styled.push('\n');
-                    }
-                    if state.link_stack.is_empty() && state.table.is_none() {
-                        self.write_block_lines(output, &styled, state.quote);
-                    } else {
-                        state.append_raw(output, &styled);
-                    }
+            Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => {
+                Self::ensure_newlines(output, 2);
+            }
+            Event::Html(html) => {
+                let visible = strip_html_comments(&html);
+                let visible = visible.trim_matches('\n');
+                if !visible.trim().is_empty() {
+                    self.write_block_lines(output, visible, state.quote);
                 }
+            }
+            Event::InlineHtml(text) => {
+                let visible = strip_html_comments(&text);
+                if !visible.trim().is_empty() {
+                    self.append_inline_literal(&visible, state, output);
+                }
+            }
+            Event::InlineMath(text) | Event::DisplayMath(text) => {
+                self.append_inline_literal(text.as_ref(), state, output);
             }
             Event::FootnoteReference(reference) => {
                 let marker = format!("[{reference}]");
-                state.append_raw(output, &state.inline_style(&marker).to_string());
+                let style = state.inline_span_style(false);
+                if !state.push_link_piece(&marker, Some(style)) {
+                    state.append_raw(output, &state.inline_style(&marker).to_string());
+                }
             }
             Event::TaskListMarker(done) => {
                 state.append_raw(output, if done { "[x] " } else { "[ ] " });
@@ -472,39 +549,30 @@ impl TerminalRenderer {
             Event::Start(Tag::Link { dest_url, .. }) => {
                 state.link_stack.push(LinkState {
                     destination: dest_url.to_string(),
-                    text: String::new(),
+                    pieces: Vec::new(),
                 });
             }
             Event::End(TagEnd::Link) => {
                 if let Some(link) = state.link_stack.pop() {
-                    let label = if link.text.is_empty() {
-                        link.destination.clone()
-                    } else {
-                        link.text
-                    };
-                    let markdown = format!("[{label}]({})", link.destination);
-                    let mut rendered = String::new();
-                    for (index, line) in markdown.split('\n').enumerate() {
-                        if index > 0 {
-                            rendered.push('\n');
-                            // Tables prefix each line after laying out the cells.
-                            if state.table.is_none() {
-                                self.write_quote_markers(&mut rendered, state.quote);
-                            }
-                        }
-                        let _ = write!(
-                            rendered,
-                            "{}",
-                            line.underlined().with(self.color_theme.link)
-                        );
-                    }
+                    let bracket_style = state.inline_span_style(false);
+                    let rendered = self.render_link(
+                        &link.destination,
+                        link.pieces,
+                        bracket_style,
+                        state.quote,
+                        state.table.is_some(),
+                    );
                     state.append_raw(output, &rendered);
                 }
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
+                state.image_depth += 1;
                 let marker = format!("[image:{dest_url}]");
-                let styled = state.inline_style(&marker).with(self.color_theme.link);
-                state.append_raw(output, &styled.to_string());
+                let style = state.inline_span_style(false);
+                if !state.push_link_piece(&marker, Some(style)) {
+                    let styled = state.inline_style(&marker).with(self.color_theme.link);
+                    state.append_raw(output, &styled.to_string());
+                }
             }
             Event::Start(Tag::Table(alignments)) => {
                 Self::ensure_newlines(output, 1);
@@ -551,8 +619,31 @@ impl TerminalRenderer {
                     table.push_cell();
                 }
             }
+            Event::End(TagEnd::Image) => {
+                state.image_depth = state.image_depth.saturating_sub(1);
+            }
             Event::Start(Tag::Paragraph | Tag::MetadataBlock(..) | _)
-            | Event::End(TagEnd::Image | TagEnd::MetadataBlock(..) | _) => {}
+            | Event::End(TagEnd::MetadataBlock(..) | _) => {}
+        }
+    }
+
+    fn append_inline_literal(&self, text: &str, state: &mut RenderState, output: &mut String) {
+        let style = state.inline_span_style(false);
+        if state.push_link_piece(text, Some(style)) {
+            return;
+        }
+        for line in text.split_inclusive('\n') {
+            // Keep resets before newlines so quote markers stay outside the style.
+            let content = line.strip_suffix('\n').unwrap_or(line);
+            let mut styled = state.inline_style(content).to_string();
+            if line.ends_with('\n') {
+                styled.push('\n');
+            }
+            if state.link_stack.is_empty() && state.table.is_none() {
+                self.write_block_lines(output, &styled, state.quote);
+            } else {
+                state.append_raw(output, &styled);
+            }
         }
     }
 
@@ -573,6 +664,90 @@ impl TerminalRenderer {
             }
             output.push_str(line);
         }
+    }
+
+    fn render_link(
+        &self,
+        destination: &str,
+        pieces: Vec<LinkPiece>,
+        bracket_style: InlineSpanStyle,
+        quote: usize,
+        in_table: bool,
+    ) -> String {
+        let mut ordered = Vec::with_capacity(pieces.len() + 2);
+        ordered.push(LinkPiece {
+            text: "[".to_string(),
+            style: Some(bracket_style),
+        });
+        if pieces.is_empty() {
+            ordered.push(LinkPiece {
+                text: destination.to_string(),
+                style: Some(bracket_style),
+            });
+        } else {
+            ordered.extend(pieces);
+        }
+        ordered.push(LinkPiece {
+            text: format!("]({destination})"),
+            style: Some(bracket_style),
+        });
+
+        let mut runs: Vec<LinkPiece> = Vec::new();
+        for piece in ordered {
+            if let Some(last) = runs.last_mut() {
+                if last.style == piece.style {
+                    last.text.push_str(&piece.text);
+                    continue;
+                }
+            }
+            runs.push(piece);
+        }
+
+        let mut rendered = String::new();
+        for run in runs {
+            for (index, line) in run.text.split('\n').enumerate() {
+                if index > 0 {
+                    rendered.push('\n');
+                    // Tables prefix each line after laying out the cells.
+                    if !in_table {
+                        self.write_quote_markers(&mut rendered, quote);
+                    }
+                }
+                if !line.is_empty() {
+                    let _ = write!(rendered, "{}", self.render_link_text(line, run.style));
+                }
+            }
+        }
+        rendered
+    }
+
+    fn render_link_text(&self, text: &str, style: Option<InlineSpanStyle>) -> String {
+        let Some(style) = style else {
+            return text.to_string();
+        };
+        let mut styled = text.stylize();
+        if style.strong {
+            styled = styled.bold();
+        }
+        if style.emphasis {
+            styled = styled.italic();
+        }
+        if style.strikethrough {
+            styled = styled.crossed_out();
+        }
+        styled = if style.inline_code {
+            styled.with(self.color_theme.inline_code)
+        } else if let Some(level) = style.heading_level {
+            match level {
+                1 => styled.bold().with(self.color_theme.heading),
+                2 => styled.bold().white(),
+                3 => styled.with(Color::Blue),
+                _ => styled.with(Color::Grey),
+            }
+        } else {
+            styled.with(self.color_theme.link)
+        };
+        format!("{}", styled.underlined())
     }
 
     fn start_item(state: &mut RenderState, output: &mut String) {
@@ -1020,12 +1195,15 @@ fn normalize_nested_fences(markdown: &str) -> String {
 /// Find a safe boundary for streaming markdown rendering.
 /// Safe boundaries are:
 /// - After a closing fence line (when fence is closed)
-/// - After an empty line
+/// - After an empty line outside indented code and multiline HTML comments
 ///
 /// This function returns the position of the last safe boundary found.
 fn find_stream_safe_boundary(markdown: &str) -> Option<usize> {
     let mut open_fence: Option<FenceMarker> = None;
     let mut last_boundary = None;
+    let mut at_block_start = true;
+    let mut in_indented_code = false;
+    let mut in_html_comment = false;
 
     for (offset, line) in markdown.split_inclusive('\n').scan(0usize, |cursor, line| {
         let start = *cursor;
@@ -1042,21 +1220,80 @@ fn find_stream_safe_boundary(markdown: &str) -> Option<usize> {
             if line_closes_fence(line_without_newline, opener) {
                 open_fence = None;
                 last_boundary = Some(offset + line.len());
+                at_block_start = true;
+            }
+            continue;
+        }
+
+        if in_html_comment {
+            if line_without_newline.contains("-->") {
+                in_html_comment = false;
+                at_block_start = false;
             }
             continue;
         }
 
         if let Some(opener) = parse_fence_opener(line_without_newline) {
             open_fence = Some(opener);
+            in_indented_code = false;
+            at_block_start = false;
+            continue;
+        }
+
+        if opens_multiline_html_comment(line_without_newline) {
+            in_html_comment = true;
+            in_indented_code = false;
+            at_block_start = false;
             continue;
         }
 
         if line_without_newline.trim().is_empty() {
-            last_boundary = Some(offset + line.len());
+            // Blank lines inside an indented code block belong to that block;
+            // splitting there would render one block as two framed blocks.
+            if !in_indented_code {
+                last_boundary = Some(offset + line.len());
+            }
+            at_block_start = true;
+            continue;
         }
+
+        let indented = has_indented_code_prefix(line_without_newline);
+        if in_indented_code && !indented {
+            in_indented_code = false;
+        }
+        if indented && at_block_start {
+            in_indented_code = true;
+        }
+        at_block_start = false;
     }
 
     last_boundary
+}
+
+fn opens_multiline_html_comment(line: &str) -> bool {
+    let indent = line.chars().take_while(|c| *c == ' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    rest.starts_with("<!--") && !rest.contains("-->")
+}
+
+fn has_indented_code_prefix(line: &str) -> bool {
+    let mut spaces = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => {
+                spaces += 1;
+                if spaces >= 4 {
+                    return true;
+                }
+            }
+            '\t' => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1101,6 +1338,26 @@ fn line_closes_fence(line: &str, opener: FenceMarker) -> bool {
 
 fn visible_width(input: &str) -> usize {
     strip_ansi(input).width()
+}
+
+fn strip_html_comments(input: &str) -> Cow<'_, str> {
+    if !input.contains("<!--") {
+        return Cow::Borrowed(input);
+    }
+
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        output.push_str(&rest[..start]);
+        let after_open = &rest[start + 4..];
+        let Some(end) = after_open.find("-->") else {
+            output.push_str(&rest[start..]);
+            return Cow::Owned(output);
+        };
+        rest = &after_open[end + 3..];
+    }
+    output.push_str(rest);
+    Cow::Owned(output)
 }
 
 fn strip_ansi(input: &str) -> String {
@@ -1311,6 +1568,31 @@ mod tests {
     fn headings_reuse_existing_block_separators() {
         let output = TerminalRenderer::new().render_markdown("> note\n\n# First\n\n## Second");
         assert_eq!(strip_ansi(&output), "│ note\n\nFirst\n\nSecond");
+    }
+
+    #[test]
+    fn horizontal_rules_reuse_block_separators() {
+        let renderer = TerminalRenderer::new();
+        assert_eq!(
+            strip_ansi(&renderer.render_markdown("Before\n\n---\n\nAfter")),
+            "Before\n\n---\n\nAfter"
+        );
+        assert_eq!(
+            strip_ansi(&renderer.render_markdown("Before\n\n---\n\n- item")),
+            "Before\n\n---\n\n• item"
+        );
+        assert_eq!(
+            strip_ansi(&renderer.render_markdown("Before\n\n---\n\n> quote")),
+            "Before\n\n---\n\n│ quote"
+        );
+        assert_eq!(
+            strip_ansi(&renderer.render_markdown("Before\n\n---\n\n---\n\nAfter")),
+            "Before\n\n---\n\n---\n\nAfter"
+        );
+        assert_eq!(
+            strip_ansi(&renderer.render_markdown("Before\n\n---")),
+            "Before\n\n---"
+        );
     }
 
     #[test]
@@ -1694,6 +1976,23 @@ mod tests {
     }
 
     #[test]
+    fn streamed_indented_code_preserves_blank_lines() {
+        let renderer = TerminalRenderer::new();
+        let markdown = "Intro\n\n    first\n\n    second\n\nOutro";
+        let mut state = MarkdownStreamState::default();
+        let mut output = String::new();
+        for chunk in ["Intro\n\n", "    first\n\n", "    second\n\n", "Outro"] {
+            if let Some(rendered) = state.push(&renderer, chunk) {
+                output.push_str(&rendered);
+            }
+        }
+        if let Some(rendered) = state.flush(&renderer) {
+            output.push_str(&rendered);
+        }
+        assert_eq!(output, renderer.render_markdown(markdown));
+    }
+
+    #[test]
     fn streaming_text_before_code_block_preserves_newline_boundary() {
         let renderer = TerminalRenderer::new();
         let mut state = MarkdownStreamState::default();
@@ -1883,5 +2182,163 @@ mod tests {
         let markdown = "~~~rust\r\nfn main() {}\r\n~~~\r\nmore";
         let after_close = markdown.find("more").expect("tail");
         assert_eq!(find_stream_safe_boundary(markdown), Some(after_close));
+    }
+
+    #[test]
+    fn link_labels_preserve_enclosing_inline_styles() {
+        use crossterm::style::Stylize;
+
+        let renderer = TerminalRenderer::new();
+        let output = renderer
+            .render_markdown("~~***[Claw](https://example.com)***~~ [plain](https://example.com)");
+        let color = renderer.color_theme.link;
+        let old = "[Claw](https://example.com)"
+            .with(color)
+            .bold()
+            .italic()
+            .crossed_out()
+            .underlined();
+        let new = "[plain](https://example.com)".with(color).underlined();
+        assert_eq!(output, format!("{old} {new}"));
+    }
+
+    #[test]
+    fn image_markers_do_not_leak_alt_text() {
+        use crossterm::style::Stylize;
+
+        let renderer = TerminalRenderer::new();
+        let color = renderer.color_theme.link;
+        let marker = "[image:diagram.png]".with(color);
+        assert_eq!(
+            renderer.render_markdown("![diagram](diagram.png)"),
+            marker.to_string()
+        );
+        assert_eq!(
+            renderer.render_markdown("![**bold** `code`](diagram.png)"),
+            marker.to_string()
+        );
+        assert_eq!(
+            strip_ansi(&renderer.render_markdown("[![alt](img.png)](https://example.com)")),
+            "[[image:img.png]](https://example.com)"
+        );
+    }
+
+    #[test]
+    fn html_comments_are_omitted_without_hiding_other_text() {
+        let renderer = TerminalRenderer::new();
+        let plain = strip_ansi(
+            &renderer.render_markdown(
+                "Before\n\n<!-- react text separator -->\n\nAfter <thinking>visible</thinking><!-- -->tail",
+            ),
+        );
+        assert!(!plain.contains("<!--"), "{plain}");
+        assert!(!plain.contains("-->"), "{plain}");
+        assert!(plain.contains("Before"), "{plain}");
+        assert!(plain.contains("After"), "{plain}");
+        assert!(plain.contains("visible"), "{plain}");
+        assert!(plain.contains("tail"), "{plain}");
+        assert!(plain.contains("<thinking>"), "{plain}");
+        assert!(plain.contains("</thinking>"), "{plain}");
+
+        let mixed =
+            strip_ansi(&renderer.render_markdown("<!-- leading --> <div>html stays visible</div>"));
+        assert!(!mixed.contains("<!--"), "{mixed}");
+        assert!(!mixed.contains("-->"), "{mixed}");
+        assert!(mixed.contains("<div>html stays visible</div>"), "{mixed}");
+
+        assert_eq!(renderer.render_markdown("<!-- hidden -->"), "");
+        assert_eq!(
+            strip_ansi(&renderer.render_markdown("> <!-- hidden -->\n> visible")),
+            "│ visible"
+        );
+        assert!(
+            strip_ansi(&renderer.render_markdown("```html\n<!-- keep -->\n```"))
+                .contains("<!-- keep -->")
+        );
+    }
+
+    #[test]
+    fn link_labels_preserve_inner_inline_styles() {
+        use crossterm::style::Stylize;
+
+        let renderer = TerminalRenderer::new();
+        let output = renderer.render_markdown("[**bold**](url)");
+        let color = renderer.color_theme.link;
+        let opening = "[".with(color).underlined();
+        let label = "bold".with(color).bold().underlined();
+        let closing = "](url)".with(color).underlined();
+        assert_eq!(output, format!("{opening}{label}{closing}"));
+    }
+
+    #[test]
+    fn markdown_preserves_ascii_punctuation() {
+        let renderer = TerminalRenderer::new();
+        let source = "\"quoted\" 'single' --flag --- wait... don't";
+        assert_eq!(strip_ansi(&renderer.render_markdown(source)), source);
+    }
+
+    #[test]
+    fn html_blocks_keep_blank_line_before_following_blocks() {
+        let renderer = TerminalRenderer::new();
+        for (source, expected) in [
+            ("<div>hi</div>\n\nafter", "<div>hi</div>\n\nafter"),
+            (
+                "<div>a</div>\n\n<div>b</div>\n\nAfter",
+                "<div>a</div>\n\n<div>b</div>\n\nAfter",
+            ),
+            ("<div>hi</div>\n\n- item", "<div>hi</div>\n\n• item"),
+            ("> <div>hi</div>\n>\n> after", "│ <div>hi</div>\n\n│ after"),
+        ] {
+            assert_eq!(
+                strip_ansi(&renderer.render_markdown(source)),
+                expected,
+                "source: {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_html_comments_are_omitted() {
+        let renderer = TerminalRenderer::new();
+        for (source, expected) in [
+            ("Before\n<!--\nhidden\n-->\nAfter", "Before\n\nAfter"),
+            (
+                "<!--\nhidden\n-->\n<div>visible</div>",
+                "<div>visible</div>",
+            ),
+        ] {
+            let output = renderer.render_markdown(source);
+            let plain = strip_ansi(&output);
+            assert!(!plain.contains("<!--"), "{plain}");
+            assert!(!plain.contains("hidden"), "{plain}");
+            assert_eq!(plain, expected, "source: {source:?}");
+        }
+    }
+
+    #[test]
+    fn streamed_multiline_html_comments_span_blank_lines() {
+        let renderer = TerminalRenderer::new();
+        let markdown = "Before\n\n<!--\nhidden\n\nstill hidden\n-->\n\nAfter";
+        let mut state = MarkdownStreamState::default();
+        let mut output = String::new();
+        for chunk in [
+            "Before\n\n",
+            "<!--\nhidden\n\n",
+            "still hidden\n-->\n\n",
+            "After",
+        ] {
+            if let Some(rendered) = state.push(&renderer, chunk) {
+                output.push_str(&rendered);
+            }
+        }
+        if let Some(rendered) = state.flush(&renderer) {
+            output.push_str(&rendered);
+        }
+
+        assert_eq!(strip_ansi(&output), "Before\n\nAfter");
+        assert_eq!(
+            strip_ansi(&output),
+            strip_ansi(&renderer.render_markdown(markdown))
+        );
     }
 }

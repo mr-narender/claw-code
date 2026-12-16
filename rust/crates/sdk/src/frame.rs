@@ -116,26 +116,34 @@ impl SdkFrame {
         }
     }
 
-    /// Set the frame's correlation UUID.
+    /// Set the frame's correlation UUID, keeping an existing `requestId` in sync.
     pub fn set_id(&mut self, id: Uuid) {
-        self.data
-            .insert("id".to_string(), Value::String(id.to_string()));
+        let id = Value::String(id.to_string());
+        if let Some(alias) = self.data.get_mut("requestId") {
+            *alias = id.clone();
+        }
+        self.data.insert("id".to_string(), id);
     }
 
     /// Read a response correlation UUID from either supported field name.
+    /// If both fields are present, they must identify the same request.
     pub fn response_id(&self) -> SdkResult<Option<Uuid>> {
-        if self.data.contains_key("id") {
-            return self.id();
+        let id = self.id()?;
+        let Some(value) = self.data.get("requestId") else {
+            return Ok(id);
+        };
+        let request_id = value.as_str().ok_or_else(|| {
+            SdkError::correlation_error("frame 'requestId' field must be a UUID string")
+        })?;
+        let request_id = Uuid::parse_str(request_id).map_err(|error| {
+            SdkError::correlation_error(format!("invalid response UUID: {error}"))
+        })?;
+        if id.is_some_and(|id| id != request_id) {
+            return Err(SdkError::correlation_error(
+                "response 'id' and 'requestId' disagree",
+            ));
         }
-        match self.data.get("requestId") {
-            None => Ok(None),
-            Some(Value::String(id)) => Uuid::parse_str(id).map(Some).map_err(|error| {
-                SdkError::correlation_error(format!("invalid response UUID: {error}"))
-            }),
-            Some(_) => Err(SdkError::correlation_error(
-                "frame 'requestId' field must be a UUID string",
-            )),
-        }
+        Ok(Some(request_id))
     }
 
     /// Read the `ok` boolean from a response frame.
@@ -380,6 +388,41 @@ mod tests {
         assert!(SdkFrame::from_json("{").is_err());
         assert!(SdkFrame::from_json("[]").is_err());
         assert!(SdkFrame::from_json("null").is_err());
+    }
+
+    #[test]
+    fn set_id_refreshes_only_existing_request_id_aliases() {
+        let mut frame = SdkFrame::broker_request(Uuid::nil(), "list".into(), Value::Null);
+        frame.set_id(Uuid::new_v4());
+        assert!(!frame.data.contains_key("requestId"));
+
+        frame
+            .data
+            .insert("requestId".into(), frame.data["id"].clone());
+        let fresh = Uuid::new_v4();
+        frame.set_id(fresh);
+        assert_eq!(frame.data["requestId"], fresh.to_string());
+        assert_eq!(frame.response_id().unwrap(), Some(fresh));
+    }
+
+    #[test]
+    fn response_id_requires_consistent_aliases() {
+        let id = Uuid::new_v4();
+        let mut frame = SdkFrame::empty();
+        frame
+            .data
+            .insert("requestId".into(), Value::String(id.simple().to_string()));
+        assert_eq!(frame.response_id().unwrap(), Some(id));
+        frame.set_id(id);
+        assert_eq!(frame.response_id().unwrap(), Some(id));
+
+        for invalid in [Value::String(Uuid::nil().to_string()), Value::Null] {
+            frame.data.insert("requestId".into(), invalid);
+            assert_eq!(
+                frame.response_id().unwrap_err().code,
+                crate::error::SdkErrorCode::CorrelationError
+            );
+        }
     }
 
     #[test]
