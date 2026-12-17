@@ -5,6 +5,120 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.113] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown treats only ASCII Markdown whitespace as blank, so lines holding Unicode spaces like U+00A0/U+3000 remain prose content and match one-shot rendering (#3681)
+
+## [0.1.112] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown now resolves reference links whose definitions arrive in later chunks (bounded deferral up to the next block boundary or 2 KiB), matching one-shot rendering (#3678)
+
+## [0.1.111] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown preserves trailing horizontal whitespace at chunk boundaries until the next block, matching one-shot rendering (#3676)
+
+## [0.1.110] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown keeps an indented code block after an empty footnote definition opener intact across blank lines, matching one-shot rendering (#3674)
+
+## [0.1.109] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown display-math blocks (`$$`) no longer keep extra spacing from delimiter newlines and match one-shot rendering (#3672)
+
+## [0.1.108] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown HTML blocks opened inside a list item now close when the list container ends, so following top-level HTML blocks render whole (#3670)
+
+## [0.1.107] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown keeps YAML/plus metadata blocks (including blank lines inside them) in one piece matching one-shot rendering (#3668)
+
+## [0.1.106] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown no longer treats a blockquote lazy continuation followed by an HTML-looking line as an HTML block that splits a fenced code block (#3666)
+
+## [0.1.105] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown no longer treats a following `: def` line as a definition-list continuation after hidden blocks like HTML comments or empty blockquotes (#3664)
+
+## [0.1.104] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown container fences now stay paired in terminal output (#3662)
+
+## [0.1.103] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown definition fences now stay paired in terminal output (#3660)
+
+## [0.1.102] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown list fences now stay paired in terminal output (#3658)
+
+## [0.1.101] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown fenced code blocks now stay inside definition lists in terminal output (#3656)
+
+## [0.1.100] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown indented code blocks now stay intact after blockquotes in terminal output (#3654)
+
+## [0.1.99] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown indented code blocks now stay intact in terminal output (#3652)
+
+## [0.1.98] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown ordered lists now keep numbering across lazy continuations in terminal output (#3650)
+
+## [0.1.97] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown loose definition lists now stay attached in terminal output (#3648)
+
+## [0.1.96] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown paragraphs now keep inline HTML tags literal in terminal output (#3646)
+
+## [0.1.95] - 2026-12-16
+
+### Fixed
+
+- Streamed Markdown complete-tag HTML blocks are now kept literal in terminal output (#3644)
+
 ## [0.1.94] - 2026-12-16
 
 ### Fixed
