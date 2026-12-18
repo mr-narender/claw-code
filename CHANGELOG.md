@@ -5,6 +5,156 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.138] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown no longer treats a [ref]: reference definition as a definition-list term, so a following fenced code block inside a definition list stays intact, matching one-shot rendering (#3731)
+
+## [0.1.137] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now recognizes list markers that close a preceding list container (for example 2) two after an indented 1. item) so following code fences stay intact, matching one-shot rendering (#3729)
+
+## [0.1.136] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now closes an empty list item before a following code fence so the fence stays outside the item, matching one-shot rendering (#3727)
+
+## [0.1.135] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now correctly resolves a [ref] link that follows a definition-list continuation instead of printing it literally, matching one-shot rendering (#3725)
+
+## [0.1.134] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now preserves runs of blank lines between blocks after a reference definition instead of collapsing them into one, matching one-shot rendering (#3723)
+
+## [0.1.133] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now preserves the leading blank line after a `[ref]:` reference definition when the following blank line is indented with a tab, matching one-shot rendering (#3721)
+
+## [0.1.132] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now resolves a forward `[ref]` link correctly when an indented paragraph continuation line and a whitespace-only line precede its definition, matching one-shot rendering (#3719)
+
+## [0.1.131] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now matches one-shot rendering when a metadata block followed a blockquote paragraph, keeping the separator newline correct instead of adding an extra blank line (#3717)
+
+## [0.1.130] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now resolves a `[ref]` forward link correctly when a thematic break and whitespace-only line precede its definition instead of emitting the literal reference (#3715)
+
+## [0.1.129] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now matches one-shot rendering when a code fence follows a colon paragraph (definition-list marker) that previously leaked the fence close early (#3713)
+
+## [0.1.128] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now matches one-shot block boundaries for lazy blockquote continuation where an unquoted list marker ends the quote, and for table header cell counts with escaped pipes or empty header cells (#3711)
+
+## [0.1.127] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown keeps an ordered list item that follows a definition list at block-start semantics, so numbering matches one-shot rendering (#3709)
+
+## [0.1.126] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown no longer leaks an indented `[^1]:` footnote definition as visible text when it follows a `[ref]:` link definition (#3707)
+
+## [0.1.125] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown recognizes block starts after GFM tables, so list items that cannot interrupt a paragraph still start a new block after a table, matching one-shot rendering (#3705)
+
+## [0.1.124] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown only lets a list item interrupt an open paragraph when CommonMark allows it (non-blank item; ordered list starts at 1), matching one-shot rendering (#3703)
+
+## [0.1.123] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown only closes a fenced code block when the closing fence line has only ASCII spaces after the marker (a trailing tab keeps the fence open), matching one-shot rendering (#3701)
+
+## [0.1.122] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown treats GFM tables inside blockquotes as block content so a following indented code block stays intact, matching one-shot rendering (#3699)
+
+## [0.1.121] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown keeps an indented code block following a blockquote containing a fenced code or HTML block intact, matching one-shot rendering (#3697)
+
+## [0.1.120] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown keeps multi-line link reference definitions and their indented continuation lines in the same block as one-shot rendering (#3695)
+
+## [0.1.119] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown ends an HTML block opened inside a definition-list item when the definition-list container ends, matching one-shot rendering (#3693)
+
+## [0.1.118] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown ends a fenced code block nested in a definition-list item when the definition-list container ends, matching one-shot rendering (#3691)
+
+## [0.1.117] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown resolves forward link references whose definition spans multiple lines (URL on the next line), matching one-shot rendering (#3689)
+
+## [0.1.116] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown ends an open list container before an unindented HTML block so a following indented fenced code block stays intact, matching one-shot rendering (#3687)
+
+## [0.1.115] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown ends a fenced code block nested in a list when the list container ends, matching one-shot rendering (#3685)
+
+## [0.1.114] - 2026-12-17
+
+### Fixed
+
+- Streamed Markdown matches raw HTML end tags case-sensitively (`</script>`, `</pre>`, `</style>`, `</textarea>`) like pulldown-cmark, so streaming matches one-shot rendering (#3683)
+
 ## [0.1.113] - 2026-12-17
 
 ### Fixed
