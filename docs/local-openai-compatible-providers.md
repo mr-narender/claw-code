@@ -569,6 +569,73 @@ OPENAI_BASE_URL=https://api.kunavo.com/v1 OPENAI_API_KEY="$KUNAVO_API_KEY" \
 
 For a model-not-found error, keep `local/` and replace everything after it with an exact ID from the list. Claw's short aliases can expand to a different ID.
 
+## Hopscotch
+
+[Hopscotch](https://hopscotchlabs.ai) is an OpenAI-compatible LLM router: one API key for models from many providers. Set `OPENAI_BASE_URL` to `https://api.hopscotchlabs.ai/v1` and `OPENAI_API_KEY` to your Hopscotch key.
+
+```bash
+export HOPSCOTCH_API_KEY="your-hopscotch-api-key"
+export OPENAI_BASE_URL="https://api.hopscotchlabs.ai/v1"
+export OPENAI_API_KEY="$HOPSCOTCH_API_KEY"
+claw --model "local/z-ai/glm-5.3" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Hopscotch ids are pinned `provider/model` pairs (`z-ai/glm-5.3`, `google-aistudio/gemini-4-neon`, `anthropic/claude-sonnet-5-5`); a bare model name returns `400 model_id_not_pinned`. Put `local/` in front of every id: the hatch selects the OpenAI-compatible transport and is removed, so the pinned id goes out unchanged. Without it, an id that starts with `anthropic/` picks the native Anthropic route and asks for `ANTHROPIC_API_KEY`.
+
+Claw asks for up to 64,000 output tokens on these routes and sends them as `max_tokens`. `z-ai/glm-5.3` allows 128,000 and handles streaming and tool calls.
+
+`GET /v1/models` requires your API key and lists the available ids:
+
+```bash
+curl -sS "https://api.hopscotchlabs.ai/v1/models" \
+  -H "Authorization: Bearer $HOPSCOTCH_API_KEY" \
+  | jq -r '.data[].id'
+```
+
+See the [Hopscotch integration docs](https://docs.hopscotchlabs.ai/integrations/overview) for setup details; keys are created in the [Hopscotch dashboard](https://platform.hopscotchlabs.ai/keys).
+
+## Cheaper Inference
+
+Use the [public catalog](https://api.cheaperinference.com/public/models) to find models that support streaming, tool calls and Chat Completions. This lookup needs no key and runs no inference. The columns are the exact model ID, maximum output tokens and input/output prices in USD per million tokens.
+
+```bash
+curl -fsS --max-time 30 https://api.cheaperinference.com/public/models |
+  jq -r '.models[]
+    | select(.model_type == "text" and .supports_streaming)
+    | select(.features | index("tool-use"))
+    | select(.supported_endpoints | index("/v1/chat/completions"))
+    | [.id, .max_output_tokens, .input_per_million, .output_per_million] | @tsv'
+```
+
+For a live, billable prompt, set `CHEAPER_INFERENCE_API_KEY` to a [Cheaper Inference key](https://platform.cheaperinference.com/dashboard/keys) with inference access. The following settings apply only to this invocation of Claw.
+
+```bash
+OPENAI_BASE_URL="https://api.cheaperinference.com/v1" \
+OPENAI_API_KEY="${CHEAPER_INFERENCE_API_KEY:?Set CHEAPER_INFERENCE_API_KEY first}" \
+  claw --model "local/gpt-5.4-mini" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Claw removes `local/` before sending the request. Keep that prefix when substituting a catalog ID, including IDs containing a slash. The request still goes to the hosted API. Claw defaults to `max_completion_tokens: 64000` for `gpt-5.4-mini`. If you switch models, check the output limit in the catalog.
+
+## AtmoRouter
+
+[AtmoRouter](https://atmorouter.dev) is a prepaid, pay-as-you-go OpenAI-compatible gateway at `https://atmorouter.dev/v1` (with an Anthropic Messages endpoint at `https://atmorouter.dev`). Inspect the [public model catalog](https://atmorouter.dev/v1/models) to check exact `prefix/model` IDs, maximum output tokens, and input/output prices in USD per million tokens. This lookup needs no key and runs no inference.
+
+```bash
+curl -fsS --max-time 30 https://atmorouter.dev/v1/models |
+  jq -r '.data[] | [.id, .max_output_tokens, .pricing.input, .pricing.output] | @tsv'
+```
+
+For a live, billable prompt, set `ATMOROUTER_API_KEY` to a key from your AtmoRouter account. The environment overrides below apply only to this invocation of Claw.
+
+```bash
+OPENAI_BASE_URL="https://atmorouter.dev/v1" \
+OPENAI_API_KEY="${ATMOROUTER_API_KEY:?Set ATMOROUTER_API_KEY first}" \
+  claw --model "local/zai/glm-5.4" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Claw removes `local/` before sending the request, so the slash-separated ID (`zai/glm-5.4`) goes out unchanged over the OpenAI-compatible transport while still targeting the remote hosted API. Keep the `local/` prefix when switching to another catalog ID (for example `local/ds/deepseek-v4-pro` or `local/grok/grok-4.7`). `zai/glm-5.4` advertises `max_output_tokens: 131072` in the catalog, above Claw's 64,000 `max_tokens` default; check the catalog's output limit before selecting another model. See the [AtmoRouter quickstart](https://atmorouter.dev/docs/quickstart) and [pricing](https://atmorouter.dev/pricing) for setup and billing details.
+
 ## Local skills install from disk
 
 Skills are discovered from Claw skill roots such as `.claw/skills/` in a workspace and `~/.claw/skills/` for user-level installs. Legacy `.codex/skills/` roots may also be scanned for compatibility, but new local Claw projects should prefer `.claw/skills/`.

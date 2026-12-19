@@ -5,6 +5,126 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.158] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now keeps nested fence pairing across container ends so a closing fence line renders the same as one-shot output (#3777)
+
+## [0.1.157] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now keeps quote/footnote fences open so following footnote and thematic-break lines render inside the code block like one-shot output (#3775)
+
+## [0.1.156] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now keeps footnote definition continuations out of code blocks so a following tab-indented line renders the same as one-shot output (#3773)
+
+## [0.1.155] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now keeps ordered list numbering across a container fence before a sibling list item so a following item renders the same as one-shot output (#3770)
+
+## [0.1.154] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now ends an empty list item across a blank line before a nested item/fence so a following fence renders the same as one-shot output (#3768)
+
+## [0.1.153] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now ends a list before a footnote definition block so a following fence renders the same as one-shot output (#3766)
+
+## [0.1.152] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now keeps a definition-list code fence inside its container so a following top-level line is not enclosed in the fence, matching one-shot rendering (#3764)
+
+## [0.1.151] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now keeps an indented list item after an empty list item and whitespace-only line in the same list with continued numbering, matching one-shot rendering (#3762)
+
+## [0.1.150] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now resolves forward reference links after blockquote and fence blocks instead of printing them literally, matching one-shot rendering (#3758)
+
+## [0.1.149] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now keeps nested code-fence headers in HTML blocks intact and releases the stream hold when a stray unclosed fence container ends, matching one-shot rendering (#3757)
+
+## [0.1.148] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now keeps ordered list numbering across an empty list item followed by a whitespace-only line, matching one-shot rendering (#3755)
+
+## [0.1.147] - 2026-12-19
+
+### Fixed
+
+- Streamed Markdown now closes empty list items on blank lines in stream boundaries so a fenced code block nested in a list item is not closed early, matching one-shot rendering (#3753)
+
+## [0.1.146] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now keeps a metadata block attached to the block that follows reference definitions instead of inserting an extra blank line, matching one-shot rendering (#3751)
+
+## [0.1.145] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now closes nested list items by content indent in stream boundaries so code fences nested in list items stay intact, matching one-shot rendering (#3747)
+
+## [0.1.144] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now keeps a fenced code block nested inside a definition list intact instead of closing it early, matching one-shot rendering (#3745)
+
+## [0.1.143] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now keeps a definition-list item after a tab-only line following an indented code line, matching one-shot rendering (#3742)
+
+## [0.1.142] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now resolves a forward [ref] link after an indented paragraph line instead of printing it literally, matching one-shot rendering (#3740)
+
+## [0.1.141] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now resolves a forward [ref] link in a paragraph when its definition follows a fenced code block, matching one-shot rendering (#3738)
+
+## [0.1.140] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now keeps an HTML block after a reference definition intact instead of inserting extra blank lines, matching one-shot rendering (#3735)
+
+## [0.1.139] - 2026-12-18
+
+### Fixed
+
+- Streamed Markdown now keeps an HTML block like </pre> right after an empty list item intact instead of inserting an extra blank line, matching one-shot rendering (#3733)
+
 ## [0.1.138] - 2026-12-18
 
 ### Fixed
