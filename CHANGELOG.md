@@ -5,6 +5,150 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.206] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now clears the open blockquote paragraph state when a nested list item closes, so a dedented line after the quoted list item ends the container and keeps the following indented code fence in the same block instead of splitting it (#3875)
+
+## [0.1.205] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now matches one-shot rendering for a thematic break line after a nested list item inside an ordered list and an empty ordered quote item, allowing a metadata block opener when the line indentation is less than the list paragraph term indent (#3873)
+
+## [0.1.204] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now treats a fenced code block inside an ordered list item blockquote as a non-paragraph nested block, so the fence sequence after it no longer streams an extra empty code block (#3871)
+
+## [0.1.203] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now renders a link reference definition line after an open paragraph as paragraph continuation text, matching one-shot rendering instead of dropping the line (#3869)
+
+## [0.1.202] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now keeps indented content inside an open blockquote paragraph, so a nested ordered list item after a tab-indented quote fence and HTML close tag streams with the same indentation as one-shot rendering (#3866)
+
+## [0.1.201] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now derives blockquote paragraph state from a list item content that starts a quote, so a separator after quote content and an HTML close tag streams like one-shot rendering without a spurious dashes block (#3864)
+
+## [0.1.200] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now detects footnote definitions using indentation relative to the open list container, so a footnote definition inside a nested list streams like one-shot rendering and a following table row is not separated by a stray blank line (#3862)
+
+## [0.1.199] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown no longer treats a line after a reference definition as a setext heading underline, so an indented close tag after a blockquote, reference definition, and list streams unindented like one-shot rendering (#3860)
+
+## [0.1.198] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now treats a reference definition as a lazy continuation anchor, so a nested list item after a blockquote, reference definition, and table renders with the same indentation as one-shot rendering (#3858)
+
+## [0.1.197] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now keeps ordered-list numbering across an empty nested list item and fenced block, so a following item is numbered 2 as in one-shot rendering (#3856)
+
+## [0.1.196] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now lowers the container indent when a line closes a nested list item, so a following tab-indented blockquote and fence render the same as one-shot rendering (#3854)
+
+## [0.1.195] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now finds the open paragraph through nested list items when deciding lazy continuation, so a tab-indented separator after an ordered nested list and whitespace line renders as plain text, matching one-shot rendering (#3852)
+
+## [0.1.194] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now ends list containers correctly when a line after a quoted nested list is dedented or indented into an indented code block, so a table row after a fence streams identically to one-shot rendering (#3850)
+
+## [0.1.193] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now checks lazy list continuation against the surviving list container indent, so a tab-only line inside a fenced code block after nested lists streams identically to one-shot rendering (#3848)
+
+## [0.1.192] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now measures HTML block openers against the surviving list container, so a dedented list item and following tab-indented blockquote after an indented HTML tag inside a list item stream identically to one-shot rendering (#3846)
+
+## [0.1.191] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now detects HTML block openers inside list and definition item content consistently with one-shot parsing, so an indented fence after an HTML comment block stays closed and streaming matches one-shot rendering (#3844)
+
+## [0.1.190] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now treats tab-indented HTML block openers inside a list item as block starts, so inline HTML after an ordered list item with an empty blockquote and whitespace lines streams identically to one-shot rendering (#3842)
+
+## [0.1.189] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown no longer adds a stray blank line before content that interrupts a fence after an ordered list item containing an empty blockquote and an indented list item; streaming now matches one-shot rendering (#3840)
+
+## [0.1.188] - 2026-12-20
+
+### Fixed
+
+- Updated the Markdown parser dependency to 0.13.6 so rendering no longer panics on inputs such as a list containing a reference definition followed by a blank tab line; also removes stray blank lines around reference definitions inside lists and blockquotes (#3838)
+
+## [0.1.187] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now keeps an indented code block intact after empty nested list items before a tab-indented table line; streaming now matches one-shot rendering (#3836)
+
+## [0.1.186] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown no longer inserts a stray blank line before content that interrupts a code fence inside an ordered list item followed by a whitespace-only line; streaming now matches one-shot rendering (#3834)
+
+## [0.1.185] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now treats an empty list item as starting a new block on the next line, so a following HTML block after indented code inside the item stays attached and rendering matches one-shot output (#3832)
+
+## [0.1.184] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now re-evaluates indented code at the surviving container level after a non-blank line closes a container, so a tab-indented code line after an empty list item stays in the same block and matches one-shot rendering (#3830)
+
+## [0.1.183] - 2026-12-20
+
+### Fixed
+
+- Streamed Markdown now handles a deferred empty-list-item boundary before computing the container indent, so a dedented indented code block or metadata block after an empty list item is measured at the surviving container level and rendering matches one-shot output (#3828)
+
 ## [0.1.182] - 2026-12-20
 
 ### Fixed
