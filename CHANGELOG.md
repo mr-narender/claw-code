@@ -5,6 +5,152 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.229] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown recognizes metadata block openers inside list and definition items (descending nested items and blockquote markers), so a blockquote thematic break line in an ordered item no longer renders as a spurious quote line (#3923)
+
+## [0.1.228] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown only treats a pending chunk as link reference definitions when its leading block is a definition run, so a definition-like line after visible continuation text stays literal like one-shot rendering (#3921)
+
+## [0.1.227] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown treats a list item containing only a thematic break like an empty list item for paragraph continuation, so an HTML comment continuation after indented backticks stays in one text block like one-shot rendering (#3919)
+
+## [0.1.226] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown detects a fenced code block opened on a nested list item such as "- - ```" using the innermost nested content indent, keeping continuation text blocks open like one-shot rendering (#3917)
+
+## [0.1.225] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown detects HTML block openers on nested list items such as "- - <!--" using the innermost nested content indent, keeping the continuation text block open like one-shot rendering (#3915)
+
+## [0.1.224] - 2026-12-22
+
+### Fixed
+
+- list_item_content now treats a list item whose first line is blank (for example "-   ") as one column of padding, so streamed Markdown renders a nested dash list item after an indented fenced block like one-shot rendering (#3913)
+
+## [0.1.223] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown keeps blockquote list-item continuation paragraphs open only when the list item content does not start a nested block such as an HTML or fenced code block, so a tilde line after a whitespace-only blank stays in one text block like one-shot rendering (#3911)
+
+## [0.1.222] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown now keeps the stream hold while a fence opened on a continuation line inside a list or definition container stays open, so repeated nested quote fences widen the trailing fence opener to match one-shot rendering (#3909)
+
+## [0.1.221] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown now treats an open nested fence stack that still needs an earlier opener widened as blocking, so repeated nested quote fences normalize the earlier opener to match one-shot rendering (#3907)
+
+## [0.1.220] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown now treats the end of a blockquote opened in the previous line inside a container as a container block start, so an indented metadata delimiter after an ordered quote fence no longer emits a spurious dash and rendering matches one-shot (#3905)
+
+## [0.1.219] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown now tracks nested list content indents for list items that begin with another list item on the same line, so an indented thematic break after a nested dash item and blank line no longer emits a spurious dash and rendering matches one-shot (#3903)
+
+## [0.1.218] - 2026-12-22
+
+### Fixed
+
+- Streamed Markdown now preserves the quoted list-item content indent across lazily continued quoted paragraphs, so an indented ordered item and fence after a quoted list stay in the open block and match one-shot rendering (#3901)
+
+## [0.1.217] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now holds buffered unresolved reference labels until a matching definition arrives, the pending buffer reaches the deferred byte limit, or the stream flushes, matching one-shot resolution (#3899)
+
+## [0.1.216] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now keeps a repeated unresolved reference label deferred when releasing buffered content so a later reference definition still resolves it, matching one-shot rendering (#3897)
+
+## [0.1.215] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now remembers labels abandoned by a forced deferred release so a later reference definition still resolves the buffered reference, matching one-shot rendering (#3894)
+
+### Documentation
+
+- Documented Hopscotch embeddings setup for `claw-rag-service` in `docs/local-openai-compatible-providers.md` (#3895)
+
+## [0.1.214] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now re-arms the nested fence normalization hold on later fence lines, so a repeated nested quote fence sequence renders the same fence width as one-shot rendering (#3892)
+
+## [0.1.213] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now treats a line containing only empty list markers as leaving the enclosing container at a block start, so an indented metadata delimiter after an empty nested list item no longer emits an extra dash line and matches one-shot rendering (#3890)
+
+## [0.1.212] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now scans the definition block from the start when locating a safe boundary after a reference definition, keeping container state accurate so a thematic break after a text reference and quote fence stays inside the open block and matches one-shot rendering (#3888)
+
+## [0.1.211] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now clears the open quote fence block state when indented code begins, so a thematic break after a quoted reference definition and fence stays inside the open block and matches one-shot rendering (#3886)
+
+## [0.1.210] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now measures a deferred metadata block boundary before retiring the opener that a closing delimiter line closes, keeping dashes and fences after a nested list item and empty quote item in one block and matching one-shot rendering (#3884)
+
+## [0.1.209] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now treats an empty list item as unable to span a blank line, so a following indented ordered item and code fence stay in the same block and match one-shot rendering (#3882)
+
+## [0.1.208] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now preserves the quoted list-item content indent across lazy quote continuation lines, so an indented thematic break after a dash and quoted fence stays inside the open code block and matches one-shot rendering (#3880)
+
+## [0.1.207] - 2026-12-21
+
+### Fixed
+
+- Streamed Markdown now keeps an indented dash and thematic break inside an open code block after a quoted list-item fence, matching one-shot rendering instead of splitting the block (#3878)
+
+### Docs
+
+- Documented BullModel as an OpenAI-compatible provider in `docs/local-openai-compatible-providers.md` (#3877)
+
 ## [0.1.206] - 2026-12-21
 
 ### Fixed
