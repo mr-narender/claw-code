@@ -5,6 +5,126 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.273] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a deferred forward reference deferred across indented code blocks and a definition-like item until its later reference definition, matching one-shot rendering (#4013)
+
+## [0.1.272] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a deferred forward reference across a trailing indented code block until its later reference definition, matching one-shot rendering (#4011)
+
+## [0.1.271] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps an inline footnote list open for a following definition-list continuation, matching one-shot rendering (#4009)
+
+## [0.1.270] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a deferred forward reference deferred across table header rows until its later reference definition, matching one-shot rendering (#4007)
+
+## [0.1.269] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown no longer lets an indented-code list item lazily continue into a following streamed HTML block, matching one-shot rendering (#4005)
+
+## [0.1.268] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a deferred forward reference across indented code blocks and a tilde fence until its later reference definition, matching one-shot rendering (#4003)
+
+## [0.1.267] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps inline tab-indented footnote definition code in one text block across a blank line and tab-indented thematic break, matching one-shot rendering (#4001)
+
+## [0.1.266] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a deferred forward reference inside the deferred region when an open fence or container follows, so a later reference definition still resolves it like one-shot rendering (#3999)
+
+## [0.1.265] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown now keeps a deferred forward reference across list items and a fence until its later reference definition, matching one-shot rendering (#3997)
+
+## [0.1.264] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown continuation detection for quoted list items now uses blockquote marker column-aware paragraph continuation checks, so an indented thematic break inside a quoted list continuation no longer emits a spurious break like one-shot rendering (#3995)
+
+## [0.1.263] - 2026-12-23
+
+### Fixed
+
+- Streamed Markdown nested-fence hold now survives fence-like lines and block markers after a container/HTML block ends, so tilde fences after an HTML block render like one-shot markdown (#3993)
+
+## [0.1.262] - 2026-12-23
+
+### Fixed
+
+- Streamed Markdown boundary scanning now clears quote paragraph and quote list-content indent state when entering indented code, so an indented list line after a backtick fence line stays in the same paragraph as one-shot rendering (#3991)
+
+## [0.1.261] - 2026-12-23
+
+### Fixed
+
+- Streamed Markdown reference-definition parsing now measures indentation from the line itself after a preceding reference definition, so a tab-indented definition line after a lazy list continuation stays a definition like one-shot rendering (#3989)
+
+## [0.1.260] - 2026-12-23
+
+### Fixed
+
+- Streamed Markdown metadata-block marker detection no longer treats a lazy continuation of an open blockquote paragraph as a metadata marker, so an indented backtick line after an ordered list blank stays in the prior text block like one-shot rendering (#3987)
+
+## [0.1.259] - 2026-12-23
+
+### Fixed
+
+- Streamed Markdown safe-boundary detection now holds boundaries after an open normalized fence opener until the next complete line arrives and clears boundaries past the opener when a later fence line can widen it, so streamed output matches one-shot rendering (#3985)
+
+## [0.1.258] - 2026-12-23
+
+### Fixed
+
+- Streamed Markdown quoted-table header detection now also requires the previous line cell count to match the delimiter cells, avoiding false lazy quoted table headers so streamed rendering matches one-shot (#3983)
+
+## [0.1.257] - 2026-12-23
+
+### Fixed
+
+- Streamed Markdown nested-fence normalization now records which opener each line closed so safe-boundary tracking can keep the outer fence open when a closer rewrote a nested frame, making streamed rendering match one-shot rendering (#3981)
+
+## [0.1.256] - 2026-12-23
+
+### Fixed
+
+- Streamed Markdown safe-boundary detection now defers the blank-line boundary after an open blockquote paragraph even when the blank line is empty (previously only whitespace-only), so a tab-indented paragraph continuation stays in one text block like one-shot rendering (#3979)
+
+## [0.1.255] - 2026-12-23
+
+### Fixed
+
+- Streamed Markdown safe-boundary detection now carries the previous chunk nested-fence container state (list_stack/definition indent) into boundary scans, so backtick fence lines after an ordered reference sequence match one-shot rendering (#3977)
+
+## [0.1.254] - 2026-12-23
+
+### Fixed
+
+- Streamed Markdown safe-boundary detection tracks empty footnote definitions as footnote_open and clears footnote_open at blank lines, so a themed break inside a footnote definition stays in the prior text block like one-shot rendering (#3975)
+
 ## [0.1.253] - 2026-12-23
 
 ### Fixed
