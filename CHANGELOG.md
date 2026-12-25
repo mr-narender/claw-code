@@ -5,6 +5,139 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.295] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown detects a quoted metadata block after a nested blockquote closes, matching one-shot rendering (#4062)
+
+## [0.1.294] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown keeps a quoted forward reference deferred across paragraph boundaries, matching one-shot rendering (#4060)
+
+## [0.1.293] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown measures wide list-item padding before treating a line as a lazy paragraph continuation, keeping trailing HTML in the same block and matching one-shot rendering (#4056)
+
+## [0.1.292] - 2026-12-25
+
+### Fixed
+
+- Auto-compaction now triggers on the latest request's context size (input plus cache tokens) instead of the lifetime cumulative total (#4052)
+- Streamed Markdown keeps the metadata newline across a quoted empty footnote definition, matching one-shot rendering (#4053)
+
+## [0.1.291] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown keeps metadata held across indented reference definitions, matching one-shot rendering (#4050)
+
+## [0.1.290] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown continues a definition list after reference definitions, matching one-shot rendering (#4048)
+
+## [0.1.289] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown defers nested fence boundaries before indented code, matching one-shot rendering (#4046)
+
+## [0.1.288] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown strips blockquote markers from reference definitions, matching one-shot rendering (#4044)
+
+## [0.1.287] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown keeps a chained footnote inline fence open, matching one-shot rendering (#4042)
+
+## [0.1.286] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps the metadata newline across chained empty footnote definitions, matching one-shot rendering (#4040)
+
+## [0.1.285] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a forward reference deferred across complete block boundaries, matching one-shot rendering (#4038)
+
+## [0.1.284] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown tracks inline footnote fences in stream boundaries, matching one-shot rendering (#4036)
+
+## [0.1.283] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a deferred forward reference deferred across inline definition-like text, matching one-shot rendering (#4034)
+
+## [0.1.282] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a container fence open across a dedented closing fence, matching one-shot rendering (#4032)
+
+## [0.1.281] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a close-tag HTML block after a quoted wide list consistent with one-shot rendering (#4029)
+
+## [0.1.280] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a deferred forward reference deferred across intervening link reference definitions, matching one-shot rendering (#4027)
+
+## [0.1.279] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps lazy continuation lines after a stale nested fence, matching one-shot rendering (#4025)
+
+## [0.1.278] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps an inline footnote list open after a paragraph so continued ordered numbering and indented code match one-shot rendering (#4023)
+
+## [0.1.277] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a deferred forward reference deferred across complete HTML tags until its later reference definition, matching one-shot rendering (#4021)
+
+## [0.1.276] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown preserves blockquote paragraph state for setext-like lines so a following ordered list keeps continued numbering, matching one-shot rendering (#4019)
+
+## [0.1.275] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown keeps a rewritten fence open before a trailing line so the line stays inside the code block, matching one-shot rendering (#4017)
+
+## [0.1.274] - 2026-12-24
+
+### Fixed
+
+- Streamed Markdown re-arms the nested fence hold on quoted fence lines so a quoted tilde fence streams identically to one-shot rendering (#4015)
+
 ## [0.1.273] - 2026-12-24
 
 ### Fixed
