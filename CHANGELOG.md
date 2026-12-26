@@ -5,6 +5,128 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.314] - 2026-12-26
+
+### Added
+
+- API crate exposes an optional per-request JSON body transform hook for provider clients (#4103)
+
+### Fixed
+
+- Streamed Markdown recognizes a metadata delimiter that opens on a quoted list-item line, matching one-shot rendering (#4104)
+
+## [0.1.313] - 2026-12-26
+
+### Added
+
+- Local OpenAI-compatible provider guide documents dory2-metal on Apple Silicon (#4099)
+
+### Fixed
+
+- Streamed Markdown recognizes a quoted metadata opener inside a list or definition container, matching one-shot rendering (#4100)
+
+## [0.1.312] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown keeps the definition container state for an indented code block after an empty definition item, so a following metadata block matches one-shot rendering (#4097)
+
+## [0.1.311] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown holds a forward reference across intervening footnote definitions instead of releasing it before the definition arrives, matching one-shot rendering (#4095)
+
+## [0.1.310] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown does not split a widened code block after a scanned fence closer paired by normalization, matching one-shot rendering (#4093)
+
+## [0.1.309] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown reopens a metadata block when a delimiter closes one and opens the next, matching one-shot rendering (#4091)
+
+## [0.1.308] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown tracks fenced code blocks that start on a quoted list item line, preserving following indented code and matching one-shot rendering (#4089)
+
+## [0.1.307] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown measures indented code after chained footnote openers, keeping following loose-list definitions intact and matching one-shot rendering (#4087)
+
+## [0.1.306] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown recognizes a metadata block opener following an empty definition item, matching one-shot rendering (#4085)
+
+## [0.1.305] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown keeps the nested-fence hold across indented paragraph lines so a carried opener widened by later inner fences matches one-shot rendering (#4083)
+
+## [0.1.304] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown recognizes a quoted metadata delimiter following a quoted list item, matching one-shot rendering (#4081)
+
+## [0.1.303] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown recognizes quoted metadata-block delimiters indented inside list items, matching one-shot rendering (#4079)
+
+## [0.1.302] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown keeps a blockquote open across an unquoted setext-underline-like lazy continuation line, preserving ordered-list numbering and matching one-shot rendering (#4077)
+
+## [0.1.301] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown boundary scanning keeps the carried nested-fence stack so pending lines parse like rendering, preventing un-widened fence openers and matching one-shot rendering (#4075)
+
+## [0.1.300] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown keeps a deferred forward reference buffered across indented paragraph lines so a later quoted reference definition still resolves it, matching one-shot rendering (#4073)
+
+## [0.1.299] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown delays releasing the nested-fence hold past the first paragraph after an HTML block ends, keeping a later-widened opener intact and matching one-shot rendering (#4071)
+
+## [0.1.298] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown keeps a nested fence hold when an HTML block ends on a fence line, matching one-shot rendering (#4069)
+
+## [0.1.297] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown recognizes quoted table headers that lazily continue a blockquote paragraph with wide indentation, keeping a following indented code block in one piece and matching one-shot rendering (#4066)
+
+## [0.1.296] - 2026-12-25
+
+### Fixed
+
+- Streamed Markdown closes a footnote container list before a streamed fence, matching one-shot rendering (#4064)
+
 ## [0.1.295] - 2026-12-25
 
 ### Fixed
