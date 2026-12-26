@@ -1,14 +1,16 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::body_transform::{BodyTransformContext, BodyTransformHook};
 use crate::error::ApiError;
+use crate::extra_headers::{ExtraHeadersContext, ExtraHeadersHook};
 use crate::http_client::build_http_client_or_default;
+use crate::sse::{next_sse_frame, split_sse_frame};
 use crate::types::{
     ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent, ContentBlockStopEvent,
     InputContentBlock, InputMessage, MessageDelta, MessageDeltaEvent, MessageRequest,
@@ -16,6 +18,7 @@ use crate::types::{
     ToolChoice, ToolDefinition, ToolResultContentBlock, Usage,
 };
 
+use super::retry::{DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, DEFAULT_MAX_RETRIES};
 use super::{preflight_message_request, resolve_model_alias, Provider, ProviderFuture};
 
 pub const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
@@ -23,9 +26,6 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_DASHSCOPE_BASE_URL: &str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
 const REQUEST_ID_HEADER: &str = "request-id";
 const ALT_REQUEST_ID_HEADER: &str = "x-request-id";
-const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(128);
-const DEFAULT_MAX_RETRIES: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenAiCompatConfig {
@@ -42,6 +42,7 @@ pub struct OpenAiCompatConfig {
 
 const XAI_ENV_VARS: &[&str] = &["XAI_API_KEY"];
 const OPENAI_ENV_VARS: &[&str] = &["OPENAI_API_KEY"];
+const CUSTOM_OPENAI_ENV_VARS: &[&str] = &["CLAWCUSTOMOPENAI_API_KEY"];
 const DASHSCOPE_ENV_VARS: &[&str] = &["DASHSCOPE_API_KEY"];
 
 // Provider-specific request body size limits in bytes
@@ -80,6 +81,18 @@ impl OpenAiCompatConfig {
         }
     }
 
+    /// OpenAI-compatible endpoint with its own environment namespace and no default URL.
+    #[must_use]
+    pub const fn custom_openai() -> Self {
+        Self {
+            provider_name: "Custom OpenAI",
+            api_key_env: "CLAWCUSTOMOPENAI_API_KEY",
+            base_url_env: "CLAWCUSTOMOPENAI_BASE_URL",
+            default_base_url: "",
+            max_request_body_bytes: OPENAI_MAX_REQUEST_BODY_BYTES,
+        }
+    }
+
     /// Alibaba `DashScope` compatible-mode endpoint (Qwen family models).
     /// Uses the OpenAI-compatible REST shape at /compatible-mode/v1.
     /// Requested via Discord #clawcode-get-help: native Alibaba API for
@@ -100,6 +113,7 @@ impl OpenAiCompatConfig {
         match self.provider_name {
             "xAI" => XAI_ENV_VARS,
             "OpenAI" => OPENAI_ENV_VARS,
+            "Custom OpenAI" => CUSTOM_OPENAI_ENV_VARS,
             "DashScope" => DASHSCOPE_ENV_VARS,
             _ => &[],
         }
@@ -115,6 +129,8 @@ pub struct OpenAiCompatClient {
     max_retries: u32,
     initial_backoff: Duration,
     max_backoff: Duration,
+    body_transform: Option<BodyTransformHook>,
+    extra_headers: Option<ExtraHeadersHook>,
 }
 
 impl OpenAiCompatClient {
@@ -136,6 +152,8 @@ impl OpenAiCompatClient {
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
+            body_transform: None,
+            extra_headers: None,
         }
     }
 
@@ -171,6 +189,8 @@ impl OpenAiCompatClient {
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
+            body_transform: None,
+            extra_headers: None,
         })
     }
 
@@ -207,7 +227,34 @@ impl OpenAiCompatClient {
             &crate::http_client::ProxyConfig::from_env(),
             timeout,
         )
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .unwrap_or_else(|_| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("clawd-rust-tools/0.1")
+                .connect_timeout(timeout.connect_timeout)
+                .timeout(timeout.request_timeout)
+                .build()
+                .expect("fallback client without proxy should always succeed")
+        });
+        self
+    }
+
+    /// Install a provider that may add outbound headers to each model request.
+    ///
+    /// The provider sees the final JSON body and can only add headers.
+    #[must_use]
+    pub fn with_extra_headers_provider(mut self, provider: ExtraHeadersHook) -> Self {
+        self.extra_headers = Some(provider);
+        self
+    }
+
+    /// Install a provider that may transform the outbound JSON body of each
+    /// model request.
+    ///
+    /// The provider sees the final rendered JSON body.
+    #[must_use]
+    pub fn with_body_transform_provider(mut self, provider: BodyTransformHook) -> Self {
+        self.body_transform = Some(provider);
         self
     }
 
@@ -229,31 +276,35 @@ impl OpenAiCompatClient {
         let request_id = request_id_from_headers(response.headers());
         let body = response.text().await.map_err(ApiError::from)?;
         if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&body) {
-            if let Some(err_obj) = raw.get("error") {
-                let msg = err_obj
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("provider returned an error")
-                    .to_string();
-                let code = err_obj
-                    .get("code")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|c| c as u16);
+            if let Some(parsed_err) = extract_gateway_error(
+                &raw,
+                reqwest::StatusCode::BAD_REQUEST,
+                "provider returned an error",
+            ) {
                 return Err(ApiError::Api {
-                    status: reqwest::StatusCode::from_u16(code.unwrap_or(400))
-                        .unwrap_or(reqwest::StatusCode::BAD_REQUEST),
-                    error_type: err_obj
-                        .get("type")
-                        .and_then(|t| t.as_str())
-                        .map(str::to_owned),
-                    message: Some(msg),
-                    request_id,
+                    status: parsed_err.status,
+                    error_type: parsed_err.error_type,
+                    message: Some(parsed_err.message),
+                    request_id: request_id.map(String::into_boxed_str),
                     body,
                     retryable: false,
-                    suggested_action: suggested_action_for_status(
-                        reqwest::StatusCode::from_u16(code.unwrap_or(400))
-                            .unwrap_or(reqwest::StatusCode::BAD_REQUEST),
+                    suggested_action: suggested_action_for_status(parsed_err.status),
+                    retry_after: None,
+                });
+            }
+        } else {
+            let trimmed_body = body.trim_start();
+            if trimmed_body.starts_with('<') {
+                return Err(ApiError::Api {
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    error_type: Some("invalid_response".to_string()),
+                    message: Some(
+                        "provider returned HTML instead of JSON (check endpoint URL)".to_string(),
                     ),
+                    request_id: request_id.map(String::into_boxed_str),
+                    body: body.chars().take(200).collect(),
+                    retryable: false,
+                    suggested_action: Some("verify the API endpoint URL is correct"),
                     retry_after: None,
                 });
             }
@@ -299,36 +350,16 @@ impl OpenAiCompatClient {
         &self,
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
-        let mut attempts = 0;
-
-        let last_error = loop {
-            attempts += 1;
-            let retryable_error = match self.send_raw_request(request).await {
-                Ok(response) => match expect_success(response).await {
-                    Ok(response) => return Ok(response),
-                    Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => error,
-                    Err(error) => return Err(error),
-                },
-                Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => error,
-                Err(error) => return Err(error),
-            };
-
-            if attempts > self.max_retries {
-                break retryable_error;
-            }
-
-            let delay = if let Some(retry_after) = retryable_error.retry_after() {
-                retry_after
-            } else {
-                self.jittered_backoff_for_attempt(attempts)?
-            };
-            tokio::time::sleep(delay).await;
-        };
-
-        Err(ApiError::RetriesExhausted {
-            attempts,
-            last_error: Box::new(last_error),
-        })
+        super::retry::send_with_retry(
+            self.max_retries,
+            self.initial_backoff,
+            self.max_backoff,
+            |_attempt| async move {
+                let response = self.send_raw_request(request).await?;
+                expect_success(response).await
+            },
+        )
+        .await
     }
 
     async fn send_raw_request(
@@ -339,44 +370,39 @@ impl OpenAiCompatClient {
         check_request_body_size_for_base_url(request, self.config(), &self.base_url)?;
 
         let request_url = chat_completions_endpoint(&self.base_url);
-        self.http
+        let request_body =
+            build_chat_completion_request_for_base_url(request, self.config(), &self.base_url);
+        let request_body = self
+            .body_transform
+            .as_ref()
+            .and_then(|body_transform| {
+                body_transform.apply(&BodyTransformContext {
+                    provider: self.config.provider_name,
+                    model: &request.model,
+                    body: &request_body,
+                })
+            })
+            .unwrap_or(request_body);
+        let mut request_builder = self
+            .http
             .post(&request_url)
             .header("content-type", "application/json")
             .bearer_auth(&self.api_key)
-            .json(&build_chat_completion_request_for_base_url(
-                request,
-                self.config(),
-                &self.base_url,
-            ))
-            .send()
-            .await
-            .map_err(ApiError::from)
-    }
-
-    fn backoff_for_attempt(&self, attempt: u32) -> Result<Duration, ApiError> {
-        let Some(multiplier) = 1_u32.checked_shl(attempt.saturating_sub(1)) else {
-            return Err(ApiError::BackoffOverflow {
-                attempt,
-                base_delay: self.initial_backoff,
-            });
-        };
-        Ok(self
-            .initial_backoff
-            .checked_mul(multiplier)
-            .map_or(self.max_backoff, |delay| delay.min(self.max_backoff)))
-    }
-
-    fn jittered_backoff_for_attempt(&self, attempt: u32) -> Result<Duration, ApiError> {
-        let base = self.backoff_for_attempt(attempt)?;
-        Ok(base + jitter_for_base(base))
+            .json(&request_body);
+        if let Some(extra_headers) = &self.extra_headers {
+            request_builder = extra_headers.apply(
+                request_builder,
+                &ExtraHeadersContext {
+                    provider: self.config.provider_name,
+                    model: &request.model,
+                    body: &request_body,
+                },
+            );
+        }
+        request_builder.send().await.map_err(ApiError::from)
     }
 }
 
-/// Process-wide counter that guarantees distinct jitter samples even when
-/// the system clock resolution is coarser than consecutive retry sleeps.
-static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Returns a random additive jitter in `[0, base]` to decorrelate retries
 /// Deserialize a JSON field as a `Vec<T>`, treating an explicit `null` value
 /// the same as a missing field (i.e. as an empty vector).
 /// Some OpenAI-compatible providers emit `"tool_calls": null` instead of
@@ -388,30 +414,6 @@ where
     T: serde::Deserialize<'de>,
 {
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-/// from multiple concurrent clients. Entropy is drawn from the nanosecond
-/// wall clock mixed with a monotonic counter and run through a splitmix64
-/// finalizer; adequate for retry jitter (no cryptographic requirement).
-fn jitter_for_base(base: Duration) -> Duration {
-    let base_nanos = u64::try_from(base.as_nanos()).unwrap_or(u64::MAX);
-    if base_nanos == 0 {
-        return Duration::ZERO;
-    }
-    let raw_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
-        });
-    let tick = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut mixed = raw_nanos
-        .wrapping_add(tick)
-        .wrapping_add(0x9E37_79B9_7F4A_7C15);
-    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    mixed ^= mixed >> 31;
-    let jitter_nanos = mixed % base_nanos.saturating_add(1);
-    Duration::from_nanos(jitter_nanos)
 }
 
 impl Provider for OpenAiCompatClient {
@@ -829,7 +831,7 @@ struct ChatMessage {
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
     tool_calls: Vec<ResponseToolCall>,
 }
 
@@ -935,16 +937,145 @@ struct DeltaFunction {
     arguments: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ErrorEnvelope {
-    error: ErrorBody,
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedGatewayError {
+    status: reqwest::StatusCode,
+    error_type: Option<String>,
+    message: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ErrorBody {
-    #[serde(rename = "type")]
-    error_type: Option<String>,
-    message: Option<String>,
+fn first_non_empty_json_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        obj.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn parse_error_status_code(value: Option<&Value>) -> Option<reqwest::StatusCode> {
+    let raw_code = match value? {
+        Value::Number(num) => num.as_u64().and_then(|n| u16::try_from(n).ok()),
+        Value::String(text) => text.trim().parse::<u16>().ok(),
+        _ => None,
+    }?;
+    (400..=599)
+        .contains(&raw_code)
+        .then(|| reqwest::StatusCode::from_u16(raw_code).ok())
+        .flatten()
+}
+
+fn non_numeric_code_str(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    if text.is_empty() || text.parse::<u16>().is_ok() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Extract structured error details from JSON error envelopes while ignoring
+/// benign `"error": null` / `"error": false` / `"error": ""` fields that some
+/// OpenAI-compatible gateways serialize alongside valid `choices`.
+fn extract_gateway_error(
+    raw: &Value,
+    default_status: reqwest::StatusCode,
+    fallback_message: &str,
+) -> Option<ParsedGatewayError> {
+    let root = raw.as_object()?;
+    let has_choices = root.get("choices").and_then(Value::as_array).is_some();
+
+    if let Some(err_val) = root.get("error") {
+        match err_val {
+            Value::Null | Value::Bool(false) => {}
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let status =
+                        parse_error_status_code(root.get("code").or_else(|| root.get("status")))
+                            .unwrap_or(default_status);
+                    let error_type = first_non_empty_json_str(root, &["type"])
+                        .map(str::to_owned)
+                        .or_else(|| non_numeric_code_str(root.get("code")));
+                    return Some(ParsedGatewayError {
+                        status,
+                        error_type,
+                        message: trimmed.to_string(),
+                    });
+                }
+            }
+            Value::Object(err_obj) => {
+                if !(err_obj.is_empty() && has_choices) {
+                    let status = parse_error_status_code(
+                        err_obj
+                            .get("code")
+                            .or_else(|| err_obj.get("status"))
+                            .or_else(|| root.get("code"))
+                            .or_else(|| root.get("status")),
+                    )
+                    .unwrap_or(default_status);
+                    let error_type = first_non_empty_json_str(err_obj, &["type"])
+                        .map(str::to_owned)
+                        .or_else(|| non_numeric_code_str(err_obj.get("code")))
+                        .or_else(|| first_non_empty_json_str(root, &["type"]).map(str::to_owned));
+                    let message = first_non_empty_json_str(err_obj, &["message", "msg", "detail"])
+                        .or_else(|| first_non_empty_json_str(root, &["message", "msg", "detail"]))
+                        .unwrap_or(fallback_message)
+                        .to_string();
+                    return Some(ParsedGatewayError {
+                        status,
+                        error_type,
+                        message,
+                    });
+                }
+            }
+            Value::Bool(true) => {
+                let status =
+                    parse_error_status_code(root.get("code").or_else(|| root.get("status")))
+                        .unwrap_or(default_status);
+                let error_type = first_non_empty_json_str(root, &["type"])
+                    .map(str::to_owned)
+                    .or_else(|| non_numeric_code_str(root.get("code")));
+                let message = first_non_empty_json_str(root, &["message", "msg", "detail"])
+                    .unwrap_or(fallback_message)
+                    .to_string();
+                return Some(ParsedGatewayError {
+                    status,
+                    error_type,
+                    message,
+                });
+            }
+            _ if !has_choices => {
+                return Some(ParsedGatewayError {
+                    status: default_status,
+                    error_type: None,
+                    message: fallback_message.to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if !has_choices && root.get("success") == Some(&Value::Bool(false)) {
+        let status = parse_error_status_code(root.get("code").or_else(|| root.get("status")))
+            .unwrap_or(default_status);
+        let error_type = first_non_empty_json_str(root, &["type"])
+            .map(str::to_owned)
+            .or_else(|| non_numeric_code_str(root.get("code")));
+        let message = first_non_empty_json_str(root, &["message", "msg", "error_msg", "detail"])
+            .unwrap_or(fallback_message)
+            .to_string();
+        return Some(ParsedGatewayError {
+            status,
+            error_type,
+            message,
+        });
+    }
+
+    None
 }
 
 /// Returns true for models known to reject tuning parameters like temperature,
@@ -1027,7 +1158,12 @@ fn url_host(url: &str) -> &str {
     host_port.split(':').next().unwrap_or("")
 }
 
-fn is_local_openai_compatible_base_url(url: &str) -> bool {
+/// Returns true when `url`'s host is loopback or a private-network address
+/// (`localhost`, `127.0.0.1`, `10.x`, `192.168.x`, `172.16-31.x`). Used to
+/// waive auth requirements for local OpenAI-compatible servers (Ollama, LM
+/// Studio, llama.cpp, vLLM) that don't expect a real API key.
+#[must_use]
+pub fn is_local_openai_compatible_base_url(url: &str) -> bool {
     let host = url_host(url.trim());
     if host.eq_ignore_ascii_case("localhost") || host == "::1" {
         return true;
@@ -1555,24 +1691,6 @@ fn parse_tool_arguments(arguments: &str) -> Value {
     serde_json::from_str(arguments).unwrap_or_else(|_| json!({ "raw": arguments }))
 }
 
-fn next_sse_frame(buffer: &mut Vec<u8>) -> Option<String> {
-    let separator = buffer
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|position| (position, 2))
-        .or_else(|| {
-            buffer
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|position| (position, 4))
-        })?;
-
-    let (position, separator_len) = separator;
-    let frame = buffer.drain(..position + separator_len).collect::<Vec<_>>();
-    let frame_len = frame.len().saturating_sub(separator_len);
-    Some(String::from_utf8_lossy(&frame[..frame_len]).into_owned())
-}
-
 fn parse_sse_frame(
     frame: &str,
     provider: &str,
@@ -1583,42 +1701,24 @@ fn parse_sse_frame(
         return Ok(None);
     }
 
-    let mut data_lines = Vec::new();
-    for line in trimmed.lines() {
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(data) = line.strip_prefix("data:") {
-            data_lines.push(data.trim_start());
-        }
-    }
+    let data_lines = split_sse_frame(trimmed).data_lines;
     // If no SSE data lines found, check if the entire frame is raw JSON (error or otherwise)
     if data_lines.is_empty() {
         // Detect raw JSON error response (not SSE-framed)
         if let Ok(raw) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Some(err_obj) = raw.get("error") {
-                let msg = err_obj
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("provider returned an error")
-                    .to_string();
-                let code = err_obj
-                    .get("code")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|c| c as u16);
-                let status = reqwest::StatusCode::from_u16(code.unwrap_or(500))
-                    .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+            if let Some(parsed_err) = extract_gateway_error(
+                &raw,
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "provider returned an error",
+            ) {
                 return Err(ApiError::Api {
-                    status,
-                    error_type: err_obj
-                        .get("type")
-                        .and_then(|t| t.as_str())
-                        .map(str::to_owned),
-                    message: Some(msg),
+                    status: parsed_err.status,
+                    error_type: parsed_err.error_type,
+                    message: Some(parsed_err.message),
                     request_id: None,
                     body: trimmed.chars().take(500).collect(),
                     retryable: false,
-                    suggested_action: suggested_action_for_status(status),
+                    suggested_action: suggested_action_for_status(parsed_err.status),
                     retry_after: None,
                 });
             }
@@ -1634,7 +1734,7 @@ fn parse_sse_frame(
                 request_id: None,
                 body: trimmed.chars().take(200).collect(),
                 retryable: false,
-                suggested_action: Some("verify the API endpoint URL is correct".to_string()),
+                suggested_action: Some("verify the API endpoint URL is correct"),
                 retry_after: None,
             });
         }
@@ -1648,29 +1748,19 @@ fn parse_sse_frame(
     // HTTP error status. Surface the error message directly rather than letting
     // ChatCompletionChunk deserialization fail with a cryptic 'missing field' error.
     if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&payload) {
-        if let Some(err_obj) = raw.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("provider returned an error in stream")
-                .to_string();
-            let code = err_obj
-                .get("code")
-                .and_then(serde_json::Value::as_u64)
-                .map(|c| c as u16);
-            let status = reqwest::StatusCode::from_u16(code.unwrap_or(400))
-                .unwrap_or(reqwest::StatusCode::BAD_REQUEST);
+        if let Some(parsed_err) = extract_gateway_error(
+            &raw,
+            reqwest::StatusCode::BAD_REQUEST,
+            "provider returned an error in stream",
+        ) {
             return Err(ApiError::Api {
-                status,
-                error_type: err_obj
-                    .get("type")
-                    .and_then(|t| t.as_str())
-                    .map(str::to_owned),
-                message: Some(msg),
+                status: parsed_err.status,
+                error_type: parsed_err.error_type,
+                message: Some(parsed_err.message),
                 request_id: None,
                 body: payload.clone(),
                 retryable: false,
-                suggested_action: suggested_action_for_status(status),
+                suggested_action: suggested_action_for_status(parsed_err.status),
                 retry_after: None,
             });
         }
@@ -1687,7 +1777,7 @@ fn parse_sse_frame(
             request_id: None,
             body: payload.chars().take(200).collect(),
             retryable: false,
-            suggested_action: Some("verify the API endpoint URL is correct".to_string()),
+            suggested_action: Some("verify the API endpoint URL is correct"),
             retry_after: None,
         });
     }
@@ -1714,7 +1804,12 @@ pub fn has_api_key(key: &str) -> bool {
 
 #[must_use]
 pub fn read_base_url(config: OpenAiCompatConfig) -> String {
-    std::env::var(config.base_url_env).unwrap_or_else(|_| config.default_base_url.to_string())
+    read_env_non_empty(config.base_url_env)
+        .ok()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| config.default_base_url.to_string())
 }
 
 fn chat_completions_endpoint(base_url: &str) -> String {
@@ -1734,6 +1829,57 @@ fn request_id_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Strin
         .map(ToOwned::to_owned)
 }
 
+fn sanitize_redirect_location(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let without_query = raw.split(['?', '#']).next().unwrap_or(raw).trim();
+    (!without_query.is_empty()).then(|| without_query.to_string())
+}
+
+fn parse_non_2xx_error_body(
+    body: &str,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> (Option<String>, Option<String>) {
+    if let Ok(raw) = serde_json::from_str::<Value>(body) {
+        if let Some(parsed) = extract_gateway_error(&raw, status, "") {
+            let message = (!parsed.message.is_empty()).then_some(parsed.message);
+            return (parsed.error_type, message);
+        }
+        if let Some(root) = raw.as_object() {
+            let error_type = first_non_empty_json_str(root, &["type"])
+                .map(str::to_owned)
+                .or_else(|| non_numeric_code_str(root.get("code")));
+            let message =
+                first_non_empty_json_str(root, &["message", "msg", "detail"]).map(str::to_owned);
+            if error_type.is_some() || message.is_some() {
+                return (error_type, message);
+            }
+        }
+    }
+
+    if status.is_redirection() {
+        let message = match sanitize_redirect_location(headers) {
+            Some(target) => format!(
+                "refused HTTP {} redirect to {target} (check base URL)",
+                status.as_u16()
+            ),
+            None => format!(
+                "refused HTTP {} redirect from API endpoint (check base URL)",
+                status.as_u16()
+            ),
+        };
+        return (Some("unexpected_redirect".to_string()), Some(message));
+    }
+
+    (None, None)
+}
+
 async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response, ApiError> {
     let status = response.status();
     if status.is_success() {
@@ -1741,22 +1887,18 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     }
 
     let headers = response.headers().clone();
-    let request_id = request_id_from_headers(&headers);
+    let request_id = request_id_from_headers(&headers).map(String::into_boxed_str);
     let body = response.text().await.unwrap_or_default();
-    let parsed_error = serde_json::from_str::<ErrorEnvelope>(&body).ok();
-    let retryable = is_retryable_status(status);
-    let retry_after = parse_retry_after(&headers, status);
+    let (error_type, message) = parse_non_2xx_error_body(&body, status, &headers);
+    let retryable = is_retryable_status(status) || is_retryable_400(status, &body);
+    let retry_after = parse_retry_after(&headers, status).map(Box::new);
 
     let suggested_action = suggested_action_for_status(status);
 
     Err(ApiError::Api {
         status,
-        error_type: parsed_error
-            .as_ref()
-            .and_then(|error| error.error.error_type.clone()),
-        message: parsed_error
-            .as_ref()
-            .and_then(|error| error.error.message.clone()),
+        error_type,
+        message,
         request_id,
         body,
         retryable,
@@ -1780,7 +1922,10 @@ fn parse_retry_after(
 }
 
 const fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504)
+    matches!(
+        status.as_u16(),
+        408 | 409 | 429 | 500 | 502 | 503 | 504 | 529
+    )
 }
 
 /// Some providers return HTTP 400 with an unparseable body when a gateway
@@ -1800,14 +1945,17 @@ fn is_retryable_400(status: reqwest::StatusCode, body: &str) -> bool {
 
 /// Generate a suggested user action based on the HTTP status code and error context.
 /// This provides actionable guidance when API requests fail.
-fn suggested_action_for_status(status: reqwest::StatusCode) -> Option<String> {
+fn suggested_action_for_status(status: reqwest::StatusCode) -> Option<&'static str> {
     match status.as_u16() {
-        401 => Some("Check API key is set correctly and has not expired".to_string()),
-        403 => Some("Verify API key has required permissions for this operation".to_string()),
-        413 => Some("Reduce prompt size or context window before retrying".to_string()),
-        429 => Some("Wait a moment before retrying; consider reducing request rate".to_string()),
-        500 => Some("Provider server error - retry after a brief wait".to_string()),
-        502..=504 => Some("Provider gateway error - retry after a brief wait".to_string()),
+        300..=399 => {
+            Some("Verify base URL points directly to the API endpoint without HTTP redirects")
+        }
+        401 => Some("Check API key is set correctly and has not expired"),
+        403 => Some("Verify API key has required permissions for this operation"),
+        413 => Some("Reduce prompt size or context window before retrying"),
+        429 => Some("Wait a moment before retrying; consider reducing request rate"),
+        500 => Some("Provider server error - retry after a brief wait"),
+        502..=504 => Some("Provider gateway error - retry after a brief wait"),
         _ => None,
     }
 }
@@ -1839,11 +1987,14 @@ impl StringExt for String {
 mod tests {
     use super::{
         build_chat_completion_request, chat_completions_endpoint, is_reasoning_model,
-        model_requires_reasoning_content_in_history, normalize_finish_reason, normalize_response,
-        openai_tool_choice, parse_tool_arguments, OpenAiCompatClient, OpenAiCompatConfig,
-        StreamState,
+        is_retryable_400, is_retryable_status, model_requires_reasoning_content_in_history,
+        normalize_finish_reason, normalize_response, openai_tool_choice, parse_tool_arguments,
+        OpenAiCompatClient, OpenAiCompatConfig, StreamState,
     };
+    use crate::body_transform::{BodyTransformContext, BodyTransformHook};
     use crate::error::ApiError;
+    use crate::extra_headers::ExtraHeadersHook;
+    use crate::test_env_lock as env_lock;
     use crate::types::{
         ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent, ContentBlockStopEvent,
         InputContentBlock, InputMessage, MessageRequest, OutputContentBlock, StreamEvent,
@@ -1852,7 +2003,97 @@ mod tests {
     use serde_json::json;
     use std::borrow::Cow;
     use std::collections::BTreeMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn spawn_status_server(status: u16, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let address = listener.local_addr().expect("local addr");
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer).expect("read request");
+            let response = format!(
+                "HTTP/1.1 {status} STATUS\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+        format!("http://{address}/v1/messages")
+    }
+
+    #[tokio::test]
+    async fn expect_success_marks_529_overloaded_retryable() {
+        let url = spawn_status_server(
+            529,
+            r#"{"error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        );
+        let response = reqwest::get(&url).await.expect("response");
+        let error = super::expect_success(response)
+            .await
+            .expect_err("529 should error");
+        assert!(error.is_retryable(), "529 overloaded must be retryable");
+    }
+
+    #[tokio::test]
+    async fn expect_success_marks_gateway_flake_400_retryable() {
+        let url = spawn_status_server(400, "HTTP 400 from backend (no parseable body)");
+        let response = reqwest::get(&url).await.expect("response");
+        let error = super::expect_success(response)
+            .await
+            .expect_err("400 should error");
+        assert!(
+            error.is_retryable(),
+            "gateway-flake 400 body must be retryable"
+        );
+        let url = spawn_status_server(400, "invalid request: max_tokens must be positive");
+        let response = reqwest::get(&url).await.expect("response");
+        let error = super::expect_success(response)
+            .await
+            .expect_err("400 should error");
+        assert!(!error.is_retryable(), "a real 400 must not be retried");
+    }
+    #[test]
+    fn retryable_statuses_are_detected() {
+        assert!(is_retryable_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(!is_retryable_status(reqwest::StatusCode::UNAUTHORIZED));
+        // Several OpenAI-compatible gateways (and Anthropic) signal overload
+        // with the non-standard 529; it is transient and must be retried.
+        assert!(is_retryable_status(
+            reqwest::StatusCode::from_u16(529).expect("529 is a valid status")
+        ));
+        assert!(!is_retryable_status(reqwest::StatusCode::BAD_REQUEST));
+    }
+
+    #[test]
+    fn gateway_flake_400_bodies_are_retryable() {
+        for body in [
+            "HTTP 400 from backend (no parseable body)",
+            "upstream connection reset by peer",
+            "Broken pipe while reading response",
+            "Empty reply from server",
+        ] {
+            assert!(
+                is_retryable_400(reqwest::StatusCode::BAD_REQUEST, body),
+                "body should be retryable: {body}"
+            );
+        }
+        assert!(!is_retryable_400(
+            reqwest::StatusCode::BAD_REQUEST,
+            "invalid request: max_tokens must be positive"
+        ));
+        assert!(!is_retryable_400(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "connection reset"
+        ));
+    }
 
     #[test]
     fn request_translation_uses_openai_compatible_shape() {
@@ -2350,13 +2591,6 @@ mod tests {
             stream: false,
             ..Default::default()
         }
-    }
-
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("env lock")
     }
 
     #[test]
@@ -3035,5 +3269,405 @@ mod tests {
         assert_eq!(super::strip_routing_prefix("kimi/kimi-k2.5"), "kimi-k2.5");
         assert_eq!(super::strip_routing_prefix("kimi-k2.5"), "kimi-k2.5"); // no prefix, unchanged
         assert_eq!(super::strip_routing_prefix("kimi/kimi-k1.5"), "kimi-k1.5");
+    }
+
+    #[tokio::test]
+    async fn extra_headers_provider_annotates_the_wire_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let address = listener.local_addr().expect("local addr");
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut buffer = [0_u8; 8192];
+            let read = stream.read(&mut buffer).expect("read request");
+            request_tx
+                .send(String::from_utf8_lossy(&buffer[..read]).into_owned())
+                .expect("send request");
+            let body = r#"{"id":"chatcmpl-test","object":"chat.completion","created":0,"model":"gpt-4o-mini","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+
+        let client = OpenAiCompatClient::new("test-key", OpenAiCompatConfig::openai())
+            .with_base_url(format!("http://{address}"))
+            .with_extra_headers_provider(ExtraHeadersHook::new(
+                |ctx: &crate::extra_headers::ExtraHeadersContext<'_>| {
+                    vec![(
+                        "x-route".to_string(),
+                        format!("{}/{}", ctx.provider, ctx.model),
+                    )]
+                },
+            ));
+        let request = MessageRequest {
+            model: "gpt-4o-mini".to_string(),
+            max_tokens: 16,
+            messages: vec![InputMessage::user_text("hello")],
+            ..Default::default()
+        };
+
+        let response = client.send_raw_request(&request).await.expect("response");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let captured = request_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("captured request");
+        assert!(
+            captured
+                .to_lowercase()
+                .contains("x-route: openai/gpt-4o-mini"),
+            "wire request must carry the provider header: {captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_transform_provider_replaces_the_wire_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let address = listener.local_addr().expect("local addr");
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut buffer = [0_u8; 8192];
+            let read = stream.read(&mut buffer).expect("read request");
+            request_tx
+                .send(String::from_utf8_lossy(&buffer[..read]).into_owned())
+                .expect("send request");
+            let body = r#"{"id":"chatcmpl-test","object":"chat.completion","created":0,"model":"gpt-4o-mini","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+
+        let client = OpenAiCompatClient::new("test-key", OpenAiCompatConfig::openai())
+            .with_base_url(format!("http://{address}"))
+            .with_body_transform_provider(BodyTransformHook::new(
+                |ctx: &BodyTransformContext<'_>| {
+                    let mut transformed = ctx.body.clone();
+                    transformed["agent_hint"] = json!({
+                        "provider": ctx.provider,
+                        "model": ctx.model,
+                    });
+                    Some(transformed)
+                },
+            ));
+        let request = MessageRequest {
+            model: "gpt-4o-mini".to_string(),
+            max_tokens: 16,
+            messages: vec![InputMessage::user_text("hello")],
+            ..Default::default()
+        };
+
+        let response = client.send_raw_request(&request).await.expect("response");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let captured = request_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("captured request");
+        let (_, body) = captured.split_once("\r\n\r\n").expect("request body");
+        let sent: serde_json::Value = serde_json::from_str(body).expect("json request body");
+        assert_eq!(sent["agent_hint"]["provider"], "OpenAI");
+        assert_eq!(sent["agent_hint"]["model"], "gpt-4o-mini");
+    }
+
+    #[test]
+    fn extract_gateway_error_ignores_null_false_and_blank_error_fields() {
+        for payload in [
+            json!({
+                "id": "chatcmpl-1",
+                "model": "gpt-4o-mini",
+                "error": null,
+                "choices": [{
+                    "message": { "role": "assistant", "content": "ok", "tool_calls": null },
+                    "finish_reason": "stop"
+                }]
+            }),
+            json!({
+                "id": "chatcmpl-2",
+                "model": "gpt-4o-mini",
+                "error": false,
+                "choices": [{
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }]
+            }),
+            json!({
+                "id": "chatcmpl-3",
+                "model": "gpt-4o-mini",
+                "error": "   ",
+                "choices": [{
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }]
+            }),
+            json!({
+                "id": "chatcmpl-4",
+                "model": "gpt-4o-mini",
+                "error": {},
+                "choices": [{
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ] {
+            assert_eq!(
+                super::extract_gateway_error(
+                    &payload,
+                    reqwest::StatusCode::BAD_REQUEST,
+                    "provider returned an error",
+                ),
+                None,
+                "benign error placeholder must not fail valid completions: {payload}"
+            );
+            let parsed: super::ChatCompletionResponse =
+                serde_json::from_value(payload).expect("completion payload should deserialize");
+            assert_eq!(parsed.choices.len(), 1);
+            assert!(parsed.choices[0].message.tool_calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn extract_gateway_error_parses_string_and_relay_success_false_envelopes() {
+        let string_err = json!({
+            "error": "Invalid API key",
+            "code": 401
+        });
+        let parsed =
+            super::extract_gateway_error(&string_err, reqwest::StatusCode::BAD_REQUEST, "fallback")
+                .expect("string error must be extracted");
+        assert_eq!(parsed.status, reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(parsed.message, "Invalid API key");
+
+        let string_code_err = json!({
+            "error": {
+                "message": "Rate limit exceeded",
+                "code": "429",
+                "type": "rate_limit_error"
+            }
+        });
+        let parsed = super::extract_gateway_error(
+            &string_code_err,
+            reqwest::StatusCode::BAD_REQUEST,
+            "fallback",
+        )
+        .expect("object error with numeric string code must be extracted");
+        assert_eq!(parsed.status, reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(parsed.error_type.as_deref(), Some("rate_limit_error"));
+        assert_eq!(parsed.message, "Rate limit exceeded");
+
+        // Business code outside 400..=599 (including values that would truncate
+        // to 200 under `u64 as u16`, such as 65_736) must fall back safely.
+        let relay_err = json!({
+            "success": false,
+            "code": 65_736,
+            "message": "Token quota exhausted"
+        });
+        let parsed =
+            super::extract_gateway_error(&relay_err, reqwest::StatusCode::BAD_REQUEST, "fallback")
+                .expect("relay success:false envelope must be extracted");
+        assert_eq!(parsed.status, reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(parsed.message, "Token quota exhausted");
+    }
+
+    #[test]
+    fn parse_sse_frame_accepts_null_error_and_surfaces_stream_errors() {
+        let ok_frame = r#"data: {"id":"chatcmpl-chunk","model":"gpt-4o-mini","error":null,"choices":[{"delta":{"content":"HELLO","tool_calls":null},"finish_reason":null}]}"#;
+        let chunk = super::parse_sse_frame(ok_frame, "OpenAI", "gpt-4o-mini")
+            .expect("null error field in SSE chunk must not fail")
+            .expect("SSE data chunk should yield Some");
+        assert_eq!(chunk.choices.len(), 1);
+        assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("HELLO"));
+
+        let err_frame = r#"data: {"error":"stream quota exceeded","code":429}"#;
+        let err = super::parse_sse_frame(err_frame, "OpenAI", "gpt-4o-mini")
+            .expect_err("string error in SSE chunk must fail");
+        match err {
+            ApiError::Api {
+                status, message, ..
+            } => {
+                assert_eq!(status, reqwest::StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(message.as_deref(), Some("stream quota exceeded"));
+            }
+            other => panic!("expected ApiError::Api, got {other:?}"),
+        }
+
+        let raw_relay_err = r#"{"success":false,"message":"token disabled"}"#;
+        let err = super::parse_sse_frame(raw_relay_err, "OpenAI", "gpt-4o-mini")
+            .expect_err("raw JSON relay error must fail");
+        match err {
+            ApiError::Api {
+                status, message, ..
+            } => {
+                assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(message.as_deref(), Some("token disabled"));
+            }
+            other => panic!("expected ApiError::Api, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_base_url_ignores_empty_or_whitespace_env_override() {
+        let _lock = env_lock();
+        let original = std::env::var_os("XAI_BASE_URL");
+
+        std::env::set_var("XAI_BASE_URL", "");
+        assert_eq!(
+            super::read_base_url(OpenAiCompatConfig::xai()),
+            super::DEFAULT_XAI_BASE_URL
+        );
+
+        std::env::set_var("XAI_BASE_URL", "   ");
+        assert_eq!(
+            super::read_base_url(OpenAiCompatConfig::xai()),
+            super::DEFAULT_XAI_BASE_URL
+        );
+
+        std::env::set_var("XAI_BASE_URL", "  https://gateway.example/v1  ");
+        assert_eq!(
+            super::read_base_url(OpenAiCompatConfig::xai()),
+            "https://gateway.example/v1"
+        );
+
+        match original {
+            Some(value) => std::env::set_var("XAI_BASE_URL", value),
+            None => std::env::remove_var("XAI_BASE_URL"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_message_handles_null_error_and_null_tool_calls_over_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let address = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept connection");
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer).await.expect("read request");
+            let body = r#"{"id":"chatcmpl-nulls","object":"chat.completion","model":"gpt-4o-mini","error":null,"choices":[{"index":0,"message":{"role":"assistant","content":"HELLO_WORLD_123","tool_calls":null},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        });
+
+        let client = OpenAiCompatClient::new("test-key", OpenAiCompatConfig::openai())
+            .with_base_url(format!("http://{address}/v1"))
+            .with_retry_policy(
+                0,
+                std::time::Duration::from_millis(1),
+                std::time::Duration::from_millis(1),
+            );
+        let request = MessageRequest {
+            model: "gpt-4o-mini".to_string(),
+            max_tokens: 16,
+            messages: vec![InputMessage::user_text("hello")],
+            ..Default::default()
+        };
+
+        let response = client
+            .send_message(&request)
+            .await
+            .expect("null error and null tool_calls should succeed");
+        server_task.await.expect("server task");
+        assert_eq!(
+            response.content,
+            vec![OutputContentBlock::Text {
+                text: "HELLO_WORLD_123".to_string()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_refuses_http_redirects_without_forwarding_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind target");
+        target_listener
+            .set_nonblocking(true)
+            .expect("set nonblocking");
+        let target_addr = target_listener.local_addr().expect("target addr");
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect");
+        let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = redirect_listener.accept().await.expect("accept redirect");
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer).await.expect("read request");
+            let location = format!("http://{target_addr}/v1/chat/completions?token=secret-leak");
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\n\r\n"
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write redirect");
+        });
+
+        let client = OpenAiCompatClient::new("super-secret-key", OpenAiCompatConfig::openai())
+            .with_base_url(format!("http://{redirect_addr}/v1"))
+            .with_retry_policy(
+                0,
+                std::time::Duration::from_millis(1),
+                std::time::Duration::from_millis(1),
+            );
+        let request = MessageRequest {
+            model: "gpt-4o-mini".to_string(),
+            max_tokens: 16,
+            messages: vec![InputMessage::user_text("hello")],
+            ..Default::default()
+        };
+
+        let err = client
+            .send_message(&request)
+            .await
+            .expect_err("307 redirect must be refused");
+        match err {
+            ApiError::Api {
+                status,
+                error_type,
+                message,
+                retryable,
+                ..
+            } => {
+                assert_eq!(status, reqwest::StatusCode::TEMPORARY_REDIRECT);
+                assert_eq!(error_type.as_deref(), Some("unexpected_redirect"));
+                assert!(!retryable);
+                let msg = message.expect("redirect error message");
+                assert!(msg.contains(&format!("http://{target_addr}/v1/chat/completions")));
+                assert!(
+                    !msg.contains("secret-leak"),
+                    "redirect diagnostic must strip query parameters: {msg}"
+                );
+            }
+            other => {
+                server_task.abort();
+                panic!("expected ApiError::Api for refused redirect, got {other:?}");
+            }
+        }
+        server_task.await.expect("server task");
+
+        assert!(
+            target_listener.accept().is_err(),
+            "redirect target must never receive a connection or Authorization header"
+        );
     }
 }
