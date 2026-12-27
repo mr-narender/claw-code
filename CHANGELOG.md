@@ -5,6 +5,159 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.338] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown treats a fence line whose normalization rewrite pairs it with an already-ended container fence as a fresh opener, keeping chunk splits aligned with one-shot rendering (#4157)
+
+## [0.1.337] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown starts a new paragraph level when a blockquote line adds quote markers, so indented continuations in nested quotes keep their code block boundaries and match one-shot rendering (#4155)
+
+### Documentation
+
+- Add Voight OpenAI-compatible provider setup to the local provider documentation (#4154)
+
+## [0.1.336] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown ends a container table when a following line dedents below the enclosing list or definition container, preventing an early chunk boundary in lazy paragraphs (#4152)
+
+## [0.1.335] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown recognizes a reference-definition continuation after a metadata block (for example an indented `[^1]:` line after another reference definition), holding the chunk boundary and matching one-shot rendering (#4149)
+- Update local OpenAI-compatible provider documentation for MartLLM keys using the `mart_` prefix while older `ull_` keys remain valid (#4150)
+
+## [0.1.334] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown detects a quoted empty footnote indented inside a definition item, holding the chunk boundary so the following fence opens a top-level block and matches one-shot rendering (#4147)
+
+## [0.1.333] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown tracks inline list items in chained footnote definitions, keeping subsequent `: more` definition items separate and matching one-shot rendering (#4145)
+
+## [0.1.332] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown keeps a blockquote paragraph open across an empty ordered list marker line (lazy continuation) instead of starting a type-7 HTML block, matching one-shot rendering (#4143)
+
+## [0.1.331] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown recognizes a quoted footnote definition with inline metadata content after a quoted reference definition as a block start, matching one-shot rendering (#4141)
+
+## [0.1.330] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown keeps a dedented line that closes a normalized nested-fence opener in the same chunk, so widened openers stay paired with their closer and match one-shot rendering (#4139)
+
+## [0.1.329] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown recognizes a metadata delimiter carried as quoted footnote definition inline content and holds boundaries until a closing delimiter arrives, matching one-shot rendering (#4137)
+
+## [0.1.328] - 2026-12-27
+
+### Fixed
+
+- Streamed Markdown recognizes a metadata delimiter carried as footnote definition inline content and holds boundaries until a closing delimiter arrives, matching one-shot rendering (#4135)
+
+## [0.1.327] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown treats a quoted footnote definition whose content is empty or indented code as leaving no paragraph open, matching one-shot rendering (#4133)
+
+## [0.1.326] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown keeps deferred forward references across unfinished trailing blocks (paragraphs or list items not yet closed by a blank line), matching one-shot rendering (#4131)
+
+## [0.1.325] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown counts completed paragraphs before releasing the nested-fence boundary hold, matching one-shot rendering (#4129)
+
+## [0.1.324] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown keeps the open quoted paragraph depth across lazy blockquote continuation lines and recognizes a shallower quoted metadata delimiter as a block start, matching one-shot rendering (#4127)
+
+## [0.1.323] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown closes stale open list containers before an inline footnote list item, matching one-shot rendering (#4125)
+
+## [0.1.322] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown no longer treats a quoted paragraph continuation line as a table header, matching one-shot rendering (#4123)
+
+## [0.1.321] - 2026-12-26
+
+### Added
+
+- Local OpenAI-compatible provider guide documents MartLLM and Ainestra Cloud hosted setups (#4118, #4120)
+
+### Fixed
+
+- Streamed Markdown keeps the nested-fence boundary hold across container fence-like lines after an HTML block, matching one-shot rendering (#4121)
+
+## [0.1.320] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown keeps a forward reference deferred across a trailing unfinished paragraph after a completed fence block, matching one-shot rendering (#4116)
+
+## [0.1.319] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown recognizes a quoted metadata opener carried by a quoted list item that interrupts an open quoted paragraph, matching one-shot rendering (#4114)
+
+## [0.1.318] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown recognizes a quoted metadata opener after a quoted reference definition, matching one-shot rendering (#4112)
+
+## [0.1.317] - 2026-12-26
+
+### Added
+
+- Local OpenAI-compatible provider guide documents DropRouter hosted setup (#4110)
+
+## [0.1.316] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown treats a fence after a quoted empty footnote definition as a lazily quoted fence pulldown-cmark closes immediately, matching one-shot rendering (#4108)
+
+## [0.1.315] - 2026-12-26
+
+### Fixed
+
+- Streamed Markdown tracks an indented code block started on a definition item line so a following dedented metadata delimiter is held as a metadata block, matching one-shot rendering (#4106)
+
 ## [0.1.314] - 2026-12-26
 
 ### Added

@@ -191,11 +191,11 @@ curl -sS "https://llmtr.com/v1/models" \
 
 ## MartLLM
 
-[MartLLM](https://martllm.com) is a pay-as-you-go OpenAI-compatible gateway (prepaid, no free tier). Set `OPENAI_BASE_URL` to `https://api.martllm.com/v1` and `OPENAI_API_KEY` to a bearer key (`ull_...`).
+[MartLLM](https://martllm.com) is a pay-as-you-go OpenAI-compatible gateway (prepaid, no free tier). Set `OPENAI_BASE_URL` to `https://api.martllm.com/v1` and `OPENAI_API_KEY` to a bearer key (`mart_...`; keys made before the rename start with `ull_` and still work).
 
 ```bash
 export OPENAI_BASE_URL="https://api.martllm.com/v1"
-export OPENAI_API_KEY="ull_..."
+export OPENAI_API_KEY="mart_..."
 claw --model "local/deepseek/deepseek-v4-flash" prompt "Reply exactly HELLO_WORLD_123"
 ```
 
@@ -757,6 +757,77 @@ Flatkey ids have no vendor prefix (`deepseek-v4-1-flash-1214`, `glm-5.4`, `kimi-
 Claw asks for up to 64,000 output tokens on these routes. Flatkey checks that the balance covers the full answer before it runs the request and charges the real use afterwards, so a nearly empty account can get a `402` (`insufficient_user_quota`) even for a short prompt.
 
 `GET https://router.flatkey.ai/v1/models` lists the ids your key can use. See the [Flatkey API access guide](https://docs.flatkey.ai/guides/api-access) for keys and account setup.
+
+## DropRouter
+
+[DropRouter](https://droprouter.com) is a prepaid API for models from several labs on one key. It passes each request to a third-party supplier that runs the model. It serves OpenAI Chat Completions at `https://droprouter.com/v1`. The model list, with context lengths and prices in USD per million tokens, is public and needs no key:
+
+```bash
+curl -fsS --max-time 30 https://droprouter.com/v1/models |
+  jq -r '.data[] | select(.type == "chat")
+    | [.id, .context_length, .pricing.input_per_million, .pricing.output_per_million] | @tsv'
+```
+
+For a live, billable prompt, create a key in the [DropRouter dashboard](https://droprouter.com/#api-keys) and pass it to a single Claw invocation:
+
+```bash
+OPENAI_BASE_URL="https://droprouter.com/v1" \
+OPENAI_API_KEY="${DROPROUTER_API_KEY:?Set DROPROUTER_API_KEY first}" \
+  claw --model "local/glm-5.4" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+DropRouter ids have no vendor prefix (`glm-5.4`, `gpt-6.3-astra`, `deepseek-v4.1-flash`). Keep `local/` in front of every one: Claw removes it before sending the request, and the id reaches DropRouter unchanged.
+
+DropRouter checks that the balance covers the longest answer Claw asks for before it runs the request, and charges the real use afterwards. A nearly empty account can get a `402` even for a short prompt.
+
+See the [DropRouter docs](https://droprouter.com/docs) for keys and account setup.
+
+## Ainestra Cloud
+
+[Ainestra Cloud](https://ainestracloud.com/) is a pay-as-you-go multi-model API gateway serving Claude, GPT, Gemini, DeepSeek, GLM, Kimi, Qwen, and MiniMax from one balance. It serves OpenAI Chat Completions at `https://api.ainestracloud.com/v1`. A public pricing snapshot is available without an API key:
+
+```bash
+curl -fsS --max-time 30 https://api.ainestracloud.com/api/v1/pricing/public |
+  jq -r '.data.models[]
+    | [.name, .provider, .gateway_cny_per_million.input, .gateway_cny_per_million.output] | @tsv'
+```
+
+For a live, billable prompt, create a key at [Ainestra Cloud](https://ainestracloud.com/) and pass it to a single Claw invocation:
+
+```bash
+OPENAI_BASE_URL="https://api.ainestracloud.com/v1" \
+OPENAI_API_KEY="${AINESTRA_API_KEY:?Set AINESTRA_API_KEY first}" \
+  claw --model "local/deepseek-v4-pro" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Standard chat model ids have no vendor prefix (for example `deepseek-v4-pro`, `gpt-6.2-sol`, `claude-sonnet-5-6`, `gemini-3.8-flash`, `glm-5.3`, `kimi-k3`), and multi-group keys also accept `<route_slug>/<model>`. Keep `local/` in front of the id: Claw strips `local/` before sending the request so the model id reaches Ainestra Cloud unchanged.
+
+`GET https://api.ainestracloud.com/v1/models` with your bearer key lists the exact ids available to that key. See the [Ainestra Cloud model catalog](https://ainestracloud.com/models/) and [Ainestra Cloud docs](https://docs.ainestracloud.com/) for setup details.
+
+## Voight
+
+[Voight](https://voight.xyz) is a prepaid API for open and commercial models from Qwen, Z.ai, Google, Mistral, Meta and OpenAI (open-weight) on one key. It serves OpenAI Chat Completions at `https://gateway.voight.xyz/v1`. The model list, with context lengths, output limits and prices in USD per million tokens, is public and needs no key:
+
+```bash
+curl -fsS --max-time 30 https://gateway.voight.xyz/v1/models |
+  jq -r 'def usd: tonumber * 1e9 | round / 1000;
+    .data[] | [.id, .context_length, .max_output_tokens,
+      (.pricing.prompt | usd), (.pricing.completion | usd)] | @tsv'
+```
+
+For a live, billable prompt, create a key in the [Voight dashboard](https://dashboard.voight.xyz/keys) and pass it to a single Claw invocation:
+
+```bash
+OPENAI_BASE_URL="https://gateway.voight.xyz/v1" \
+OPENAI_API_KEY="${VOIGHT_API_KEY:?Set VOIGHT_API_KEY first}" \
+  claw --model "local/z-ai/glm-5.3-flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Voight ids are vendor-prefixed (`z-ai/glm-5.3-flash`, `qwen/qwen4-35b-a3b`, `google/gemini-3.8-flash`). Keep `local/` in front of every one: Claw removes it before sending the request, and the catalog id reaches Voight unchanged. Without it, `qwen/` ids would take the DashScope route.
+
+When Claw asks for more output tokens than a model can write, Voight lowers the request to the model's limit (`max_output_tokens` in the list above) instead of rejecting it. It checks that the balance covers that longest answer before it runs the request, and charges the real use afterwards, so a nearly empty account can get a `402` even for a short prompt.
+
+See the [Voight docs](https://docs.voight.xyz/gateway/quickstart) for keys and account setup.
 
 ## Local skills install from disk
 
