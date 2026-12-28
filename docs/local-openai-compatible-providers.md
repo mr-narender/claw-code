@@ -305,7 +305,7 @@ See the [WorldRouter quickstart](https://www.worldrouter.ai/docs/quickstart) for
 
 ## onomeo
 
-[onomeo](https://onomeo.com) is an OpenAI-compatible gateway for Claude, GPT, Gemini and DeepSeek models. Set `OPENAI_BASE_URL` to `https://onomeo.com/v1` and `OPENAI_API_KEY` to your onomeo key.
+[onomeo](https://web.archive.org/web/20261108044908/https://onomeo.com/) is an OpenAI-compatible gateway for Claude, GPT, Gemini and DeepSeek models. Set `OPENAI_BASE_URL` to `https://onomeo.com/v1` and `OPENAI_API_KEY` to your onomeo key.
 
 ```bash
 export ONOMEO_API_KEY="your-onomeo-api-key"
@@ -828,6 +828,50 @@ Voight ids are vendor-prefixed (`z-ai/glm-5.3-flash`, `qwen/qwen4-35b-a3b`, `goo
 When Claw asks for more output tokens than a model can write, Voight lowers the request to the model's limit (`max_output_tokens` in the list above) instead of rejecting it. It checks that the balance covers that longest answer before it runs the request, and charges the real use afterwards, so a nearly empty account can get a `402` even for a short prompt.
 
 See the [Voight docs](https://docs.voight.xyz/gateway/quickstart) for keys and account setup.
+
+## GMI Cloud
+
+[GMI Cloud](https://www.gmicloud.ai) serves OpenAI-compatible chat completions and a model list at `https://api.gmi-serving.com/v1` with bearer keys. See the [GMI Cloud LLM API reference](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference) for keys and account setup.
+
+```bash
+OPENAI_BASE_URL="https://api.gmi-serving.com/v1" \
+OPENAI_API_KEY="${GMI_CLOUD_API_KEY:?Set GMI_CLOUD_API_KEY first}" \
+  claw --model "local/deepseek-ai/DeepSeek-V4-Flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+GMI Cloud ids are vendor-prefixed (`deepseek-ai/DeepSeek-V4-Flash`). Keep `local/` in front of every one: Claw removes it before sending the request, and the catalog id reaches GMI Cloud unchanged (without it, `deepseek-ai/` ids could take another provider route).
+
+The GMI Cloud model pages list a maximum of 16,384 output tokens for the models they name, while Claw asks for up to 64,000 by default. Set `plugins.maxOutputTokens` (for example `16384`) in `.claw/settings.local.json` to fit the model's output allowance:
+
+```json
+{
+  "plugins": {
+    "maxOutputTokens": 16384
+  }
+}
+```
+
+## HaryAI
+
+[HaryAI](https://haryai.com/en) is a hosted, pay-as-you-go API for chat, image and video models from DeepSeek, Anthropic, OpenAI, Moonshot AI and MiniMax. It serves OpenAI Chat Completions at `https://api.haryai.com/v1`. `GET /v1/models` needs a key and lists the models that key can use; `model_type` separates the chat models from the image, video and audio ones:
+
+```bash
+curl -fsS --max-time 30 https://api.haryai.com/v1/models \
+  -H "Authorization: Bearer ${HARYAI_API_KEY:?Set HARYAI_API_KEY first}" |
+  jq -r '.data[] | select(.model_type == "text") | [.id, .display_name, .contextTokens] | @tsv'
+```
+
+For a live, billable prompt, create a key on the [HaryAI account page](https://haryai.com/en/dashboard) and pass it to a single Claw invocation:
+
+```bash
+OPENAI_BASE_URL="https://api.haryai.com/v1" \
+OPENAI_API_KEY="${HARYAI_API_KEY:?Set HARYAI_API_KEY first}" \
+  claw --model "local/deepseek-flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+HaryAI ids have no vendor prefix (`deepseek-flash`, `kimi-k3.1-pro`, `claude-sonnet-5-6`). Keep `local/` in front of every one: Claw removes it before sending the request, and the id reaches HaryAI unchanged.
+
+The account is prepaid: a request that costs more than the balance gets a `402` with code `insufficient_user_quota`. See the [HaryAI API docs](https://haryai.com/en/docs/api) for the model table and error codes.
 
 ## Local skills install from disk
 
