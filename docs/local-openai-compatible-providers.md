@@ -736,7 +736,7 @@ See the [AIGROW setup guide](https://aigrow.gg/ai-api/guide) for keys and accoun
 
 ## Flatkey
 
-[Flatkey](https://flatkey.ai) is a prepaid gateway: one OpenAI-compatible API key for more than 100 models, including DeepSeek, GLM, Kimi, Qwen and Gemini. It serves Chat Completions at `https://router.flatkey.ai/v1`. The text models and their prices in USD per million tokens are public and need no key:
+[Flatkey](https://flatkey.ai) is a prepaid AI infrastructure platform: one API key for more than 100 image, video and text models, among them Nano Banana 3, GPT Image, Seedance, Gemini and DeepSeek. Claw uses the text models, over the OpenAI-compatible Chat Completions at `https://router.flatkey.ai/v1`. The text models and their prices in USD per million tokens are public and need no key:
 
 ```bash
 curl -fsS --max-time 30 https://flatkey.ai/api/models/price-index |
@@ -803,6 +803,30 @@ OPENAI_API_KEY="${AINESTRA_API_KEY:?Set AINESTRA_API_KEY first}" \
 Standard chat model ids have no vendor prefix (for example `deepseek-v4-pro`, `gpt-6.2-sol`, `claude-sonnet-5-6`, `gemini-3.8-flash`, `glm-5.3`, `kimi-k3`), and multi-group keys also accept `<route_slug>/<model>`. Keep `local/` in front of the id: Claw strips `local/` before sending the request so the model id reaches Ainestra Cloud unchanged.
 
 `GET https://api.ainestracloud.com/v1/models` with your bearer key lists the exact ids available to that key. See the [Ainestra Cloud model catalog](https://ainestracloud.com/models/) and [Ainestra Cloud docs](https://docs.ainestracloud.com/) for setup details.
+
+## Anubis Router
+
+[Anubis Router](https://anubisrouter.com) is a prepaid gateway: one key for Claude, GPT, Gemini, Grok, DeepSeek, Qwen, Kimi and GLM models, and for abliterated variants of some open-weight ones. It passes each request to the lab that made the model or to a partner that hosts it. It serves OpenAI Chat Completions at `https://api.anubisrouter.com/v1`. Context lengths and rates are in the public [model catalog](https://anubisrouter.com/models). `GET /v1/models` needs a key and lists the ids that key can use:
+
+```bash
+curl -fsS --max-time 30 https://api.anubisrouter.com/v1/models \
+  -H "Authorization: Bearer ${ANUBIS_ROUTER_API_KEY:?Set ANUBIS_ROUTER_API_KEY first}" |
+  jq -r '.data[].id'
+```
+
+For a live, billable prompt, create a key in the [Anubis Router console](https://anubisrouter.com/console/keys) and pass it to a single Claw invocation:
+
+```bash
+OPENAI_BASE_URL="https://api.anubisrouter.com/v1" \
+OPENAI_API_KEY="${ANUBIS_ROUTER_API_KEY:?Set ANUBIS_ROUTER_API_KEY first}" \
+  claw --model "local/deepseek/deepseek-v4.1-flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+Anubis Router ids are `lab/model` pairs (`deepseek/deepseek-v4.1-flash`, `anthropic/claude-haiku-5.5`, `qwen/qwen4-35b-abliterated`). Keep `local/` in front of every one: Claw removes it before sending the request, and the id goes out unchanged. Without it, an `anthropic/` id picks the native Anthropic route and a `qwen/` id the DashScope one.
+
+Claw asks for up to 64,000 output tokens on these routes, or 32,000 when the id contains `opus`. Anubis Router sets aside the cost of the longest answer before it runs the request and charges the real use afterwards, so a nearly empty account can get a `402` (`insufficient_credits`) even for a short prompt.
+
+See the [Anubis Router docs](https://anubisrouter.com/docs) for keys, limits and errors.
 
 ## Voight
 
@@ -872,6 +896,58 @@ OPENAI_API_KEY="${HARYAI_API_KEY:?Set HARYAI_API_KEY first}" \
 HaryAI ids have no vendor prefix (`deepseek-flash`, `kimi-k3.1-pro`, `claude-sonnet-5-6`). Keep `local/` in front of every one: Claw removes it before sending the request, and the id reaches HaryAI unchanged.
 
 The account is prepaid: a request that costs more than the balance gets a `402` with code `insufficient_user_quota`. See the [HaryAI API docs](https://haryai.com/en/docs/api) for the model table and error codes.
+
+## CodingPass
+
+[CodingPass](https://codingpass.ai) is a monthly coding plan for models from Anthropic, OpenAI, Google, DeepSeek, Moonshot AI, Zhipu, MiniMax, Alibaba and others on one key. Usage is metered against the plan's allowance at each lab's official API prices. It serves OpenAI Chat Completions and Responses at `https://codingpass.ai/v1`, and the Anthropic Messages API at `https://codingpass.ai`. `GET /v1/models` needs a key and lists the models that key's plan includes, with context and output limits:
+
+```bash
+curl -fsS --max-time 30 https://codingpass.ai/v1/models \
+  -H "Authorization: Bearer ${CODINGPASS_API_KEY:?Set CODINGPASS_API_KEY first}" |
+  jq -r '.data[] | [.id, .context_length, .max_output_tokens] | @tsv'
+```
+
+For a live prompt that counts against your allowance, create a key on the [CodingPass Keys page](https://codingpass.ai/app/keys) and pass it to a single Claw invocation:
+
+```bash
+OPENAI_BASE_URL="https://codingpass.ai/v1" \
+OPENAI_API_KEY="${CODINGPASS_API_KEY:?Set CODINGPASS_API_KEY first}" \
+  claw --model "local/deepseek-v4.1-flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+CodingPass ids have no vendor prefix (`deepseek-v4.1-flash`, `glm-5.3-flash`, `gpt-6-luna`, `claude-sonnet-5-6`). Keep `local/` in front of every one on this route: Claw removes it before sending the request, and the id reaches CodingPass unchanged.
+
+Claude models can also use Claw's Anthropic route. Pass the key as `ANTHROPIC_AUTH_TOKEN` (sent as a bearer token), not `ANTHROPIC_API_KEY`, and leave `/v1` off the base URL:
+
+```bash
+ANTHROPIC_BASE_URL="https://codingpass.ai" \
+ANTHROPIC_AUTH_TOKEN="${CODINGPASS_API_KEY:?Set CODINGPASS_API_KEY first}" \
+  claw --model "claude-sonnet-5-6" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+There is no overage charge. When a 5-hour, weekly or monthly cap is reached, requests return `429` with the reset time in the message and a `retry-after` header; `GET /v1/quota` with the same key shows what is left. A model outside the key's plan returns `404` with the message `Model '<id>' not found in your plan`. See the [CodingPass docs](https://codingpass.ai/docs) for every error code.
+
+## OakLM
+
+[OakLM](https://oaklm.com) is a hosted API for DeepSeek, GLM, Kimi, Qwen and other models, paid with prepaid credit or a 30-day plan. It serves OpenAI Chat Completions at `https://api.oaklm.com/v1`. `GET /v1/models` needs a key and lists the models that can answer now, with their context lengths:
+
+```bash
+curl -fsS --max-time 30 https://api.oaklm.com/v1/models \
+  -H "Authorization: Bearer ${OAKLM_API_KEY:?Set OAKLM_API_KEY first}" |
+  jq -r '.data[] | [.id, .context_length] | @tsv'
+```
+
+For a live, billable prompt, create a key in the [OakLM console](https://oaklm.com/docs) and pass it to a single Claw invocation:
+
+```bash
+OPENAI_BASE_URL="https://api.oaklm.com/v1" \
+OPENAI_API_KEY="${OAKLM_API_KEY:?Set OAKLM_API_KEY first}" \
+  claw --model "local/deepseek-flash-4.1-cyber" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+OakLM ids have no vendor prefix (`deepseek-flash-4.1-cyber`, `glm-5.3`). Keep `local/` in front of every one: Claw removes it before sending the request, and the id reaches OakLM unchanged.
+
+Claw asks for up to 64,000 output tokens by default. OakLM accepts that and ends the reply at the model's own limit, which is 16,384 tokens for `deepseek-flash-4.1-cyber`. The models read text only. A request without enough credit gets a `402`. See the [OakLM quickstart](https://oaklm.com/docs) for the limits of each model.
 
 ## Local skills install from disk
 
