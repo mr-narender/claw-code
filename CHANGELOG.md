@@ -5,6 +5,65 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.365] - 2026-12-30
+
+### Added
+
+- Document how to route Nodecode Cyber v1 through Chat Completions with the `local/` model prefix (#4226)
+
+### Fixed
+
+- Streamed Markdown keeps a container metadata opener across an HTML block, matching one-shot rendering (#4227)
+- Streamed Markdown keeps a fence open after a lazy empty ordered item, matching one-shot rendering (#4229)
+- Streamed Markdown keeps an HTML-block fence-like opener hold across a list fence, matching one-shot rendering (#4230)
+- Streamed Markdown starts a container's indented code at block start before metadata, matching one-shot rendering (#4231)
+- Streamed Markdown strips the list container indent in streamed reference definitions, matching one-shot rendering (#4232)
+- Streamed Markdown requires term context for definition markers in the fence scan, matching one-shot rendering (#4233)
+
+## [0.1.364] - 2026-12-30
+
+### Fixed
+
+- Streamed Markdown opens the top-level fence after a lazily quoted footnote fence, matching one-shot rendering (#4224)
+
+## [0.1.363] - 2026-12-30
+
+### Fixed
+
+- Streamed Markdown keeps a lazily quoted footnote paragraph open across a list boundary, matching one-shot rendering (#4222)
+
+## [0.1.362] - 2026-12-29
+
+### Fixed
+
+- Streamed Markdown holds an indented HTML-nested fence opener across intervening paragraphs, matching one-shot rendering (#4216)
+- Streamed Markdown keeps a quoted setext paragraph after a hidden definition chain, matching one-shot rendering (#4218)
+- Streamed Markdown keeps a quoted footnote's indented code across blank lines, matching one-shot rendering (#4219)
+- Streamed Markdown ends an empty list item before tracking the top-level fence, matching one-shot rendering (#4220)
+
+## [0.1.361] - 2026-12-29
+
+### Fixed
+
+- Streamed Markdown keeps the ordered list after chained quoted footnote reference definitions consistent with one-shot rendering (#4212)
+- Streamed Markdown keeps a quoted list's lazy setext paragraph open so a following definition list and ordered list match one-shot rendering (#4214)
+- Streamed Markdown holds the trailing fence after a chained quoted empty footnote definition, keeping the following line inside the code block (#4215)
+
+## [0.1.360] - 2026-12-29
+
+### Fixed
+
+- Streamed Markdown keeps the ordered-list continuation after a quoted footnote reference definition consistent with one-shot rendering (#4209)
+- Streamed Markdown closes a stale nested quote depth after a shallower quoted reference definition, so a later indented `---` line stays inside the code block and matches one-shot rendering (#4211)
+
+## [0.1.359] - 2026-12-29
+
+### Fixed
+
+- Streamed Markdown keeps loose definition list paragraph spacing for continuation definitions after a nested code block, matching one-shot rendering (#4206)
+- Streamed Markdown recognizes a quoted metadata opener after a list item's paragraph, keeping the quoted line hidden and matching one-shot rendering (#4207)
+- Streamed Markdown keeps a pending metadata block closed instead of reopening it after lazily continued list content, matching one-shot rendering (#4208)
+
 ## [0.1.358] - 2026-12-29
 
 ### Fixed
