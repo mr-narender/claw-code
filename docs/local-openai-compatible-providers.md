@@ -942,12 +942,12 @@ For a live, billable prompt, create a key in the [OakLM console](https://oaklm.c
 ```bash
 OPENAI_BASE_URL="https://api.oaklm.com/v1" \
 OPENAI_API_KEY="${OAKLM_API_KEY:?Set OAKLM_API_KEY first}" \
-  claw --model "local/deepseek-flash-4.1-cyber" prompt "Reply exactly HELLO_WORLD_123"
+  claw --model "local/deepseek-v4.1-flash-1214" prompt "Reply exactly HELLO_WORLD_123"
 ```
 
-OakLM ids have no vendor prefix (`deepseek-flash-4.1-cyber`, `glm-5.3`). Keep `local/` in front of every one: Claw removes it before sending the request, and the id reaches OakLM unchanged.
+OakLM ids have no vendor prefix (`deepseek-v4.1-flash-1214`, `glm-5.3`). Keep `local/` in front of every one: Claw removes it before sending the request, and the id reaches OakLM unchanged.
 
-Claw asks for up to 64,000 output tokens by default. OakLM accepts that and ends the reply at the model's own limit, which is 16,384 tokens for `deepseek-flash-4.1-cyber`. The models read text only. A request without enough credit gets a `402`. See the [OakLM quickstart](https://oaklm.com/docs) for the limits of each model.
+Claw asks for up to 64,000 output tokens by default. OakLM accepts that and ends the reply at the model's own limit, which is 16,384 tokens for `deepseek-v4.1-flash-1214`. The models read text only. A request without enough credit gets a `402`. See the [OakLM quickstart](https://oaklm.com/docs) for the limits of each model.
 
 ## Nodecode
 
@@ -960,6 +960,28 @@ OPENAI_API_KEY="${NODECODE_API_KEY:?Set NODECODE_API_KEY first}" \
 ```
 
 Keep `local/` in the Claw command. It selects Chat Completions even with Anthropic credentials set. Claw removes the prefix and sends `nodecode-cyber-v1` to [Nodecode](https://nodecode.ai/docs/cyber).
+
+## SUPERTOKEN
+
+[SUPERTOKEN](https://supertoken.id) is a prepaid AI API gateway: one OpenAI-compatible API key for prepaid API credits, paid once with no subscription and no auto-billing. It is an API-credit service, not a crypto or NFT product. Set `OPENAI_BASE_URL` to `https://api.supertoken.id/v1` and `OPENAI_API_KEY` to your SUPERTOKEN key.
+
+```bash
+export SUPERTOKEN_API_KEY=your-supertoken-key
+export OPENAI_BASE_URL="https://api.supertoken.id/v1"
+export OPENAI_API_KEY="$SUPERTOKEN_API_KEY"
+claw --model "local/st/GLM-5.3-Flash" prompt "Reply exactly HELLO_WORLD_123"
+```
+
+SUPERTOKEN ids are prefixed (`st/GLM-5.3-Flash`). Put `local/` in front of every one: the hatch selects the OpenAI-compatible transport and is removed, so the catalog id goes out unchanged.
+
+The model list needs your key and shows the ids that key can call:
+
+```bash
+curl -sS "https://api.supertoken.id/v1/models" \
+  -H "Authorization: Bearer $OPENAI_API_KEY" | jq -r '.data[].id'
+```
+
+See [SUPERTOKEN](https://supertoken.id) for keys and account setup.
 
 ## Local skills install from disk
 
