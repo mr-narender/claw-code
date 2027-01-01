@@ -5,6 +5,87 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.387] - 2027-01-01
+
+### Fixed
+
+- Streamed Markdown keeps the indented loose definition list title continuation loose, matching one-shot rendering (#4305)
+- Streamed Markdown keeps the quoted reference-definition paragraph open for indented continuation, matching one-shot rendering (#4306)
+- Streamed Markdown ends a nested footnote definition before a dedented fence, matching one-shot rendering (#4308)
+
+## [0.1.386] - 2027-01-01
+
+### Fixed
+
+- Streamed Markdown keeps the list open across a lazy quoted footnote thematic break, matching one-shot rendering (#4301)
+
+## [0.1.385] - 2027-01-01
+
+### Fixed
+
+- Streamed Markdown unwraps quoted list items in a lazy footnote chain, matching one-shot rendering (#4300)
+
+## [0.1.384] - 2027-01-01
+
+### Fixed
+
+- Streamed Markdown keeps the fence open for a stale container-fence closer without a rewrite, matching one-shot rendering (#4297)
+
+## [0.1.383] - 2027-01-01
+
+### Fixed
+
+- Streamed Markdown keeps the fence open after a nested-list footnote definition, matching one-shot rendering (#4293)
+
+## [0.1.382] - 2026-12-31
+
+### Fixed
+
+- Streamed Markdown keeps the list container across a lazy quoted footnote fence, matching one-shot rendering (#4289)
+
+## [0.1.381] - 2026-12-31
+
+### Fixed
+
+- Streamed Markdown keeps a list open across a lazy quoted footnote chain, matching one-shot rendering (#4286)
+
+## [0.1.380] - 2026-12-31
+
+### Fixed
+
+- `/export` in the REPL keeps the requested file extension instead of appending `.txt` to any name not already ending in it (#4283)
+- Streamed Markdown keeps an indented continuation after a quoted footnote reference definition, matching one-shot rendering (#4284)
+
+## [0.1.379] - 2026-12-31
+
+### Fixed
+
+- Streamed Markdown closes a dedented list fence when the scan pairs a closer with an untracked opener, matching one-shot rendering (#4280)
+
+## [0.1.378] - 2026-12-31
+
+### Fixed
+
+- Streamed Markdown resets quoted table state on a container block, matching one-shot rendering (#4277)
+
+## [0.1.377] - 2026-12-31
+
+### Fixed
+
+- Streamed Markdown holds explicit forward references across intervening paragraphs, matching one-shot rendering (#4273)
+
+## [0.1.376] - 2026-12-31
+
+### Fixed
+
+- Streamed Markdown keeps a footnote metadata block across a streamed blank line, matching one-shot rendering (#4272)
+
+## [0.1.375] - 2026-12-31
+
+### Fixed
+
+- Streamed Markdown keeps an open list across a nested quoted lazy continuation, matching one-shot rendering (#4269)
+
 ## [0.1.374] - 2026-12-31
 
 ### Fixed
