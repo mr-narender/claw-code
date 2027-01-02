@@ -211,7 +211,8 @@ Global workspace override flags: `--cwd PATH`, `-C PATH`, and `--directory PATH`
 
 Supported permission modes (default: `workspace-write`):
 
-- `read-only` allows inspection-only local tools such as file reads, glob/grep searches, local skills, and status-style reporting. It does not allow workspace mutation, network-fetch/search tools, or arbitrary command execution.
+- The explicit label `default` starts with read-only access but honors matching `permissions.allow` rules for higher-level tools. Omitting the mode still defaults to `workspace-write`. Use `plan` or `read-only` to enforce the ceiling.
+- `read-only` allows inspection-only local tools such as file reads, glob/grep searches, local skills, and status-style reporting. It does not allow workspace mutation, network-fetch/search tools, or arbitrary command execution. `read-only` is a ceiling: even if an allow rule is configured, it cannot grant access to tools requiring higher permissions.
 - `workspace-write` is the safe default. It allows reads plus direct file-editing tools inside the current workspace, including write/edit/notebook/config/plan-mode updates, while still gating network-fetch/search tools, arbitrary shell execution, subagent launches, REPL subprocesses, and other full-access tools behind an explicit escalation.
 - `danger-full-access` allows every registered tool requirement, including arbitrary command execution, web fetch/search, subagent launches, subprocess REPLs, and unrestricted tool access. Select it only with an explicit `--permission-mode danger-full-access`, `--dangerously-skip-permissions`, `--skip-permissions`, env, or config opt-in.
 
@@ -389,6 +390,27 @@ These are the models registered in the built-in alias table with known token lim
 
 Any model name that does not match an alias is passed through verbatim after provider routing is resolved. This is how you use OpenRouter model slugs (`openai/gpt-4.1-mini` with a custom `OPENAI_BASE_URL`), Ollama tags (`llama3.2` or `qwen2.5-coder:7b`), slash-containing local IDs (`local/Qwen/Qwen3.6-27B-FP8`), or full Anthropic model IDs (`claude-sonnet-4-20250514`).
 
+### Output token limit
+
+Set `plugins.maxOutputTokens` in a settings file, such as
+`.claw/settings.local.json`, to override the output token allowance sent by the
+`claw` CLI:
+
+```json
+{
+  "plugins": {
+    "maxOutputTokens": 1024
+  }
+}
+```
+
+The CLI loads this setting when constructing the conversation client and applies
+it to each model request, including requests after tool results. When omitted,
+the existing per-model defaults remain in effect. Choose a positive limit that
+fits the server's output allowance and leaves room for the input within its
+context window. This setting does not automatically query server limits and
+does not configure separate sub-agent clients or the `claw-analog` binary.
+
 ### User-defined aliases
 
 You can add custom aliases in any settings file (`~/.claw/settings.json`, `.claw/settings.json`, or `.claw/settings.local.json`):
@@ -564,12 +586,46 @@ Useful interactive commands include `/help`, `/status`, `/cost`, `/config`, `/se
 Runtime config is loaded in this order, with later entries overriding earlier ones:
 
 1. `~/.claw.json`
-2. `~/.config/claw/settings.json`
+2. `~/.claw/settings.json`
 3. `<repo>/.claw.json`
 4. `<repo>/.claw/settings.json`
 5. `<repo>/.claw/settings.local.json`
 
-The list is also the precedence chain: project-local settings override project settings, project settings override the legacy project `.claw.json`, and project files override user files. `claw --output-format json config` includes each discovered file's `precedence_rank`, `wins_for_keys`, and `shadowed_keys` so automation can see which file controls each effective key without reimplementing the merge order.
+With `CLAW_CONFIG_HOME` set, the first two paths are `.claw.json` in its parent directory and `settings.json` inside it. For the same scalar key, the last accepted value wins. Arrays such as `permissions.deny` and `permissions.ask` combine across files, so an empty local list does not clear shared rules. `claw --output-format json config` reports each discovered file's `precedence_rank`, `wins_for_keys`, and `shadowed_keys`.
+
+### Untrusted project settings
+
+Repository settings (`.claw.json`, `.claw/settings.json`) are untrusted. Before merging them with user settings, `claw` filters them as follows:
+
+- **Hooks** (`hooks.*`): Project hooks are always stripped. User and local settings (`.claw/settings.local.json`) may define hooks.
+- **MCP servers** (`mcpServers`): Project servers are stripped before validation. See [Migrating project MCP servers](#migrating-project-mcp-servers).
+- **Permission grants** (`permissions.allow`): Only user and local settings may grant access.
+- **Permission modes** (`permissions.defaultMode`, legacy top-level `permissionMode`): Project files may select only modes that resolve to read-only. Use `plan` or `read-only` for shared restrictions. Project files can select `default` only in builds where it aliases read-only. Builds where `default` honors grants as a distinct mode ignore that selection in project files.
+- **Permission restrictions** (`permissions.deny`, `permissions.ask`) remain active from project files, as they only limit access.
+
+`claw` warns about ignored settings. Selecting a shared mode does not clear user or local `permissions.allow` rules. In builds without a read-only enforcement ceiling, a matching grant can still authorize a tool even when `claw status` reports `read-only`. Review inherited grants as well as the reported mode.
+
+**Migrating existing settings:** Keep shared `plan` or `read-only` modes and `deny` and `ask` rules in the project settings. Move only reviewed `permissions.allow` rules to an untracked `.claw/settings.local.json` for this checkout or `~/.claw/settings.json` for all projects.
+
+To preserve the shared mode, omit both `permissions.defaultMode` and legacy `permissionMode` from the local file. For example, local `permissions.defaultMode: workspace-write` replaces shared `permissions.defaultMode: plan` but not shared legacy `permissionMode: plan`. In the other direction, shared `permissions.defaultMode: plan` clears an earlier user `permissionMode: workspace-write`. Check `claw status --output-format json` for the effective `permission_mode` and `claw --output-format json config` for `shadowed_keys` after migration.
+
+## Migrating project MCP servers
+
+`claw` ignores the entire `mcpServers` block in `<repo>/.claw.json` and
+`<repo>/.claw/settings.json` before validation and merging. Project entries
+cannot override user servers and do not count as invalid servers. There is no
+project approval prompt, and stdio commands can run during tool discovery.
+
+Review each command, argument, environment variable, and remote URL before
+moving trusted entries under `mcpServers` in one of these files:
+
+- **All projects:** `~/.claw/settings.json` (or `$CLAW_CONFIG_HOME/settings.json`).
+- **This checkout only:** `<repo>/.claw/settings.local.json`. Keep this file
+  out of version control. Local entries override user entries with the same name.
+
+Run `claw mcp --output-format json` to verify the resulting server list.
+To see which project files had `mcpServers` ignored, check `warnings` in
+`claw --output-format json config`.
 
 ## MCP server validation
 
@@ -594,6 +650,23 @@ The list is also the precedence chain: project-local settings override project s
 ```
 
 `status --output-format json` mirrors this under `mcp_validation`, and `doctor --output-format json` includes an `mcp validation` check so automation can repair every rejected server entry without losing usable MCP servers.
+
+### Persistent cross-session memory (optional `stdio` MCP example)
+
+For persistent cross-session memory across workspaces without setting any external API key, you can add an opt-in user-scope `stdio` entry such as [Claude-Mem](https://github.com/thedotmack/claude-mem) to `~/.claw.json` (or `~/.claw/settings.json`):
+
+```json
+{
+  "mcpServers": {
+    "claude-mem": {
+      "command": "npx",
+      "args": ["-y", "claude-mem@17.18.1", "mcp"]
+    }
+  }
+}
+```
+
+Requirements for this local `stdio` server: Node `^20.19.0 || >=22.12.0` and Bun `>=1.2.16`; local SQLite/FTS5 MCP reads require no API key. Verify that Claw loads it cleanly with `claw mcp --output-format json`.
 
 ## Hook configuration
 

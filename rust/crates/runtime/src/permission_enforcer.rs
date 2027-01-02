@@ -81,8 +81,10 @@ impl PermissionEnforcer {
 
         let active_mode = self.policy.active_mode();
 
-        // Check if active mode meets the dynamically determined required mode
-        if active_mode >= required_mode {
+        // Check if active mode meets the dynamically determined required mode.
+        // Ranked explicitly: `PermissionMode` no longer derives `Ord`, so the
+        // ladder is a named function rather than declaration order.
+        if active_mode.privilege_rank() >= required_mode.privilege_rank() {
             return EnforcementResult::Allowed;
         }
 
@@ -109,7 +111,7 @@ impl PermissionEnforcer {
         let mode = self.policy.active_mode();
 
         match mode {
-            PermissionMode::ReadOnly => EnforcementResult::Denied {
+            PermissionMode::Default | PermissionMode::ReadOnly => EnforcementResult::Denied {
                 tool: "write_file".to_owned(),
                 active_mode: mode.as_str().to_owned(),
                 required_mode: PermissionMode::WorkspaceWrite.as_str().to_owned(),
@@ -146,7 +148,7 @@ impl PermissionEnforcer {
         let mode = self.policy.active_mode();
 
         match mode {
-            PermissionMode::ReadOnly => {
+            PermissionMode::Default | PermissionMode::ReadOnly => {
                 if is_read_only_command(command) {
                     EnforcementResult::Allowed
                 } else {

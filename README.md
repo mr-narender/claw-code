@@ -7,15 +7,26 @@
   <a href="https://github.com/Yeachan-Heo/gajae-code">
     <img src="https://img.shields.io/badge/Gajae--Code-red--claw%20agent%20harness-B22222?style=for-the-badge&logo=github&logoColor=white" alt="Gajae-Code banner" />
   </a>
+  <a href="https://github.com/Yeachan-Heo/gajae-way">
+    <img src="https://img.shields.io/badge/gajae--way-agent%20to%20employee-EE4D37?style=for-the-badge&logo=github&logoColor=white" alt="gajae-way banner" />
+  </a>
 </p>
 
 <p align="center">
   <a href="https://github.com/code-yeongyu/lazycodex">
-    <img src="https://opengraph.githubassets.com/lazycodex-card/code-yeongyu/lazycodex" alt="LazyCodex GitHub card" width="280" />
+    <img src="https://opengraph.githubassets.com/lazycodex-card/code-yeongyu/lazycodex" alt="LazyCodex GitHub card" width="260" />
   </a>
   <a href="https://github.com/Yeachan-Heo/gajae-code">
-    <img src="https://opengraph.githubassets.com/gajae-code-card/Yeachan-Heo/gajae-code" alt="Gajae-Code GitHub card" width="280" />
+    <img src="https://opengraph.githubassets.com/gajae-code-card/Yeachan-Heo/gajae-code" alt="Gajae-Code GitHub card" width="260" />
   </a>
+  <a href="https://github.com/Yeachan-Heo/gajae-way">
+    <img src="https://opengraph.githubassets.com/gajae-way-card/Yeachan-Heo/gajae-way" alt="gajae-way GitHub card" width="260" />
+  </a>
+</p>
+
+<p align="center">
+  <strong>English</strong> ·
+  <a href="README.zh.md">中文</a>
 </p>
 
 <h3 align="center">start with the real crab-powered harnesses</h3>
@@ -24,6 +35,8 @@
   <a href="https://github.com/code-yeongyu/lazycodex"><b>github.com/code-yeongyu/lazycodex</b></a>
   <br/>
   <a href="https://github.com/Yeachan-Heo/gajae-code"><b>github.com/Yeachan-Heo/gajae-code</b></a>
+  <br/>
+  <a href="https://github.com/Yeachan-Heo/gajae-way"><b>github.com/Yeachan-Heo/gajae-way</b></a>
 </p>
 
 <p align="center">
@@ -32,6 +45,9 @@
   </a>
   <a href="https://github.com/Yeachan-Heo/gajae-code">
     <img src="https://img.shields.io/badge/Open-Gajae--Code-B22222?style=flat-square&logo=github&logoColor=white" alt="Open Gajae-Code on GitHub" />
+  </a>
+  <a href="https://github.com/Yeachan-Heo/gajae-way">
+    <img src="https://img.shields.io/badge/Open-gajae--way-EE4D37?style=flat-square&logo=github&logoColor=white" alt="Open gajae-way on GitHub" />
   </a>
 </p>
 
@@ -42,6 +58,9 @@
   <a href="https://discord.gg/4Rt79F7dF">
     <img src="https://img.shields.io/badge/Discord-join%20the%20crab%20tank-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the crab tank on Discord" />
   </a>
+  <a href="https://x.com/layofflabs">
+    <img src="https://img.shields.io/badge/Follow-@layofflabs-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @layofflabs on X" />
+  </a>
 </p>
 
 <p align="center">
@@ -49,6 +68,9 @@
   <a href="https://discord.gg/GtjhvgjnV"><b>ultraworkers discord</b></a>
   ·
   <a href="https://discord.gg/4Rt79F7dF"><b>gajae-code discord</b></a>
+  <br/>
+  Follow on X:
+  <a href="https://x.com/layofflabs"><b>@layofflabs</b></a>
 </p>
 
 > [!IMPORTANT]
@@ -57,7 +79,7 @@
 >
 > As already described in the project philosophy, this is not meant to be hand-operated like a normal product repo. It is an **agent-managed exhibit**: the harnesses plan, execute, verify, label, and preserve the artifact while the crabs keep the tank running.
 >
-> If you want to actually run work, start with **[LazyCodex](https://github.com/code-yeongyu/lazycodex)** or **[Gajae-Code](https://github.com/Yeachan-Heo/gajae-code)**. If you want to inspect the strange little fossil of the Claw Code moment, continue below.
+> If you want to actually run work, start with **[LazyCodex](https://github.com/code-yeongyu/lazycodex)** or **[Gajae-Code](https://github.com/Yeachan-Heo/gajae-code)**. To put a coding agent in your team's Slack, Discord, or Telegram, use **[gajae-way](https://github.com/Yeachan-Heo/gajae-way)**. If you want to inspect the strange little fossil of the Claw Code moment, continue below.
 >
 > For the longer public explanation behind this philosophy, see [here](https://x.com/realsigridjin/status/2039472968624185713).
 
@@ -80,11 +102,11 @@
 </p>
 
 <p align="center">
-  <a href="https://star-history.com/#ultraworkers/claw-code&Date">
+  <a href="https://star-history.dera.page/#ultraworkers/claw-code&Date">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ultraworkers/claw-code&type=Date&theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ultraworkers/claw-code&type=Date" />
-      <img alt="Star history for ultraworkers/claw-code" src="https://api.star-history.com/svg?repos=ultraworkers/claw-code&type=Date" width="600" />
+      <source media="(prefers-color-scheme: dark)" srcset="https://star-history.dera.page/svg?repos=ultraworkers/claw-code&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://star-history.dera.page/svg?repos=ultraworkers/claw-code&type=Date" />
+      <img alt="Star history for ultraworkers/claw-code" src="https://star-history.dera.page/svg?repos=ultraworkers/claw-code&type=Date" width="600" />
     </picture>
   </a>
 </p>
@@ -291,7 +313,13 @@ Claw Code is built in the open alongside the broader UltraWorkers toolchain:
 - [oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode)
 - [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex)
 - [gajae-code](https://github.com/Yeachan-Heo/gajae-code)
+- [gajae-way](https://github.com/Yeachan-Heo/gajae-way) — puts a CLI coding agent in Slack, Discord, or Telegram
+- [Layoff Labs](https://layofflabs.com) — the lab behind gajae-code and gajae-way, [@layofflabs](https://x.com/layofflabs) on X
 - [UltraWorkers Discord](https://discord.gg/5TUQKqFWd)
+
+Community integrations:
+
+- [deja-vu](https://github.com/vshulcz/deja-vu) — local BM25 session memory across Claw Code (`~/.claw/sessions/`) and 46 other coding agents
 
 ## Ownership / affiliation disclaimer
 

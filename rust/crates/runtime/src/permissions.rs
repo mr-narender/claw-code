@@ -5,8 +5,13 @@ use serde_json::Value;
 use crate::config::RuntimePermissionRuleConfig;
 
 /// Permission level assigned to a tool invocation or runtime session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+///
+/// Deliberately **not** `PartialOrd`/`Ord`: see [`PermissionMode::privilege_rank`]
+/// for why ordering is a named function here rather than declaration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionMode {
+    /// Explicit `default` label: read-only baseline plus matching allow rules.
+    Default,
     ReadOnly,
     WorkspaceWrite,
     DangerFullAccess,
@@ -18,11 +23,59 @@ impl PermissionMode {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Default => "default",
             Self::ReadOnly => "read-only",
             Self::WorkspaceWrite => "workspace-write",
             Self::DangerFullAccess => "danger-full-access",
             Self::Prompt => "prompt",
             Self::Allow => "allow",
+        }
+    }
+
+    /// Position on the privilege ladder used by [`PermissionPolicy`].
+    ///
+    /// This is the only ranking, and `Ord` is intentionally not derived, so a
+    /// stray `active_mode >= required_mode` no longer compiles. Ranking through
+    /// declaration order meant a variant inserted in the middle of the enum
+    /// silently re-ranked the ladder, and the difference between "this tool may
+    /// run" and "this tool may run after a prompt" was therefore a property of
+    /// where an `enum` line happened to sit. Every variant is named here, so an
+    /// insertion is a build failure instead of a silent re-ranking; the two
+    /// comparisons outside this module that do read a rank — the
+    /// `PermissionEnforcer`'s `check_with_required_mode` and the `claw doctor`
+    /// permission check — now say so at the call site.
+    ///
+    /// `Prompt` and `Allow` are *modes of operation*, not privilege tiers. They
+    /// rank above every tier so those two callers keep the answers they had, but
+    /// they are never ranked *against* a tier: see [`Self::covers`].
+    #[must_use]
+    pub const fn privilege_rank(self) -> u8 {
+        match self {
+            Self::Default | Self::ReadOnly => 0,
+            Self::WorkspaceWrite => 1,
+            Self::DangerFullAccess => 2,
+            Self::Prompt => 3,
+            Self::Allow => 4,
+        }
+    }
+
+    /// Whether a session running in `self` may use a tool that requires
+    /// `required` without asking.
+    ///
+    /// Only tiers answer this by rank. `Allow` never asks and `Prompt` always
+    /// asks — it is the exact opposite of a silent allow — so neither is a
+    /// statement about how much of the workspace the session may touch, and
+    /// comparing either to `required` is comparing a mode to a tier. That
+    /// comparison is what let `Prompt`, which outranks `DangerFullAccess`, make
+    /// the ladder return `Allow` for every tool and skip the prompter entirely.
+    #[must_use]
+    pub const fn covers(self, required: Self) -> bool {
+        match self {
+            Self::Allow => true,
+            Self::Prompt => false,
+            Self::Default | Self::ReadOnly | Self::WorkspaceWrite | Self::DangerFullAccess => {
+                self.privilege_rank() >= required.privilege_rank()
+            }
         }
     }
 }
@@ -210,8 +263,13 @@ impl PermissionPolicy {
 
         let current_mode = self.active_mode();
         let required_mode = self.required_mode_for(tool_name);
-        let ask_rule = Self::find_matching_rule(&self.ask_rules, tool_name, input);
-        let allow_rule = Self::find_matching_rule(&self.allow_rules, tool_name, input);
+        let deny_mode = || PermissionOutcome::Deny {
+            reason: format!(
+                "tool '{tool_name}' requires {} permission; current mode is {}",
+                required_mode.as_str(),
+                current_mode.as_str()
+            ),
+        };
 
         match context.override_decision() {
             Some(PermissionOverride::Deny) => {
@@ -221,6 +279,13 @@ impl PermissionPolicy {
                         ToOwned::to_owned,
                     ),
                 };
+            }
+            // Enforce plan/read-only before any hook or rule can prompt
+            // for escalation. Explicit default still honors grants.
+            _ if current_mode == PermissionMode::ReadOnly
+                && !current_mode.covers(required_mode) =>
+            {
+                return deny_mode();
             }
             Some(PermissionOverride::Ask) => {
                 let reason = context.override_reason().map_or_else(
@@ -236,32 +301,15 @@ impl PermissionPolicy {
                     prompter,
                 );
             }
-            Some(PermissionOverride::Allow) => {
-                if let Some(rule) = ask_rule {
-                    let reason = format!(
-                        "tool '{tool_name}' requires approval due to ask rule '{}'",
-                        rule.raw
-                    );
-                    return Self::prompt_or_deny(
-                        tool_name,
-                        input,
-                        current_mode,
-                        required_mode,
-                        Some(reason),
-                        prompter,
-                    );
-                }
-                if allow_rule.is_some()
-                    || current_mode == PermissionMode::Allow
-                    || current_mode >= required_mode
-                {
-                    return PermissionOutcome::Allow;
-                }
-            }
-            None => {}
+            // A hook `allow` is an override, not a bypass: the ask-rule check
+            // and the privilege ladder below still run for it. Both used to be
+            // spelled out a second time inside this arm, which is why the ladder
+            // existed in two copies that had to be corrected in step — and the
+            // second copy is exactly what a fix for one of them is easy to miss.
+            Some(PermissionOverride::Allow) | None => {}
         }
 
-        if let Some(rule) = ask_rule {
+        if let Some(rule) = Self::find_matching_rule(&self.ask_rules, tool_name, input) {
             let reason = format!(
                 "tool '{tool_name}' requires approval due to ask rule '{}'",
                 rule.raw
@@ -276,9 +324,8 @@ impl PermissionPolicy {
             );
         }
 
-        if allow_rule.is_some()
-            || current_mode == PermissionMode::Allow
-            || current_mode >= required_mode
+        if current_mode.covers(required_mode)
+            || Self::find_matching_rule(&self.allow_rules, tool_name, input).is_some()
         {
             return PermissionOutcome::Allow;
         }
@@ -302,13 +349,7 @@ impl PermissionPolicy {
             );
         }
 
-        PermissionOutcome::Deny {
-            reason: format!(
-                "tool '{tool_name}' requires {} permission; current mode is {}",
-                required_mode.as_str(),
-                current_mode.as_str()
-            ),
-        }
+        deny_mode()
     }
 
     fn prompt_or_deny(
@@ -588,14 +629,142 @@ mod tests {
     }
 
     #[test]
+    fn prompt_mode_routes_to_prompter_instead_of_auto_allowing() {
+        // Regression: `Prompt` sorts above `DangerFullAccess` in the
+        // `PermissionMode` `Ord` derivation, so the `current_mode >= required_mode`
+        // ladder check used to auto-allow every tool in `Prompt` mode and never
+        // invoke the prompter — defeating the entire purpose of the mode.
+        let policy = PermissionPolicy::new(PermissionMode::Prompt)
+            .with_tool_requirement("read_file", PermissionMode::ReadOnly);
+        let mut prompter = RecordingPrompter {
+            seen: Vec::new(),
+            allow: true,
+        };
+
+        let outcome = policy.authorize("read_file", "{}", Some(&mut prompter));
+
+        assert_eq!(outcome, PermissionOutcome::Allow);
+        assert_eq!(prompter.seen.len(), 1);
+        assert_eq!(prompter.seen[0].tool_name, "read_file");
+        assert_eq!(prompter.seen[0].current_mode, PermissionMode::Prompt);
+    }
+
+    #[test]
+    fn prompt_mode_denies_when_no_prompter_is_available() {
+        let policy = PermissionPolicy::new(PermissionMode::Prompt)
+            .with_tool_requirement("read_file", PermissionMode::ReadOnly);
+
+        assert!(matches!(
+            policy.authorize("read_file", "{}", None),
+            PermissionOutcome::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn prompt_mode_prompts_for_every_privilege_tier() {
+        // The ladder used to exist twice — once on the plain path and once inside
+        // the `Some(PermissionOverride::Allow)` arm — so a hook emitting
+        // `permissionDecision: "allow"` (see `hooks.rs`) had its own route to the
+        // auto-allow. Sweeping the tiers against both routes keeps them honest now
+        // that they are one predicate.
+        for required in [
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+            PermissionMode::DangerFullAccess,
+        ] {
+            for override_decision in [None, Some(PermissionOverride::Allow)] {
+                let policy = PermissionPolicy::new(PermissionMode::Prompt)
+                    .with_tool_requirement("read_file", required);
+                let context = PermissionContext::new(
+                    override_decision,
+                    override_decision.map(|_| "hook approved".to_string()),
+                );
+                let mut prompter = RecordingPrompter {
+                    seen: Vec::new(),
+                    allow: true,
+                };
+
+                let outcome =
+                    policy.authorize_with_context("read_file", "{}", &context, Some(&mut prompter));
+
+                assert_eq!(
+                    outcome,
+                    PermissionOutcome::Allow,
+                    "an approving prompter must still pass a {required:?} tool"
+                );
+                assert_eq!(
+                    prompter.seen.len(),
+                    1,
+                    "prompt mode skipped the prompter for a {required:?} tool \
+                     (override = {override_decision:?})"
+                );
+                assert_eq!(prompter.seen[0].tool_name, "read_file");
+                assert_eq!(prompter.seen[0].current_mode, PermissionMode::Prompt);
+                assert_eq!(prompter.seen[0].required_mode, required);
+            }
+        }
+    }
+
+    #[test]
+    fn privilege_rank_orders_the_privilege_tiers() {
+        assert!(
+            PermissionMode::ReadOnly.privilege_rank()
+                < PermissionMode::WorkspaceWrite.privilege_rank()
+        );
+        assert!(
+            PermissionMode::WorkspaceWrite.privilege_rank()
+                < PermissionMode::DangerFullAccess.privilege_rank()
+        );
+    }
+
+    #[test]
+    fn privilege_rank_places_the_operating_modes_above_every_tier() {
+        // `Prompt` and `Allow` are modes of operation rather than tiers, so
+        // `covers` answers for them by name and never consults this number. They
+        // still have to rank above every tier, because two callers outside this
+        // module — the `PermissionEnforcer`'s `check_with_required_mode` and the
+        // `claw doctor` permission check — compare ranks, and a `Prompt`/`Allow`
+        // session must keep the result it had under the old derived `Ord`.
+        for mode in [PermissionMode::Prompt, PermissionMode::Allow] {
+            assert!(
+                mode.privilege_rank() > PermissionMode::DangerFullAccess.privilege_rank(),
+                "{mode:?} must outrank danger-full-access"
+            );
+            assert!(
+                mode.privilege_rank() > PermissionMode::WorkspaceWrite.privilege_rank(),
+                "{mode:?} must outrank workspace-write"
+            );
+        }
+    }
+
+    #[test]
+    fn covers_never_compares_an_operating_mode_against_a_tier() {
+        for required in [
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+            PermissionMode::DangerFullAccess,
+        ] {
+            assert!(
+                !PermissionMode::Prompt.covers(required),
+                "prompt mode must ask before running a {required:?} tool"
+            );
+        }
+        assert!(PermissionMode::Allow.covers(PermissionMode::DangerFullAccess));
+        assert!(PermissionMode::DangerFullAccess.covers(PermissionMode::WorkspaceWrite));
+        assert!(!PermissionMode::WorkspaceWrite.covers(PermissionMode::DangerFullAccess));
+    }
+
+    #[test]
     fn applies_rule_based_denials_and_allows() {
+        // Test allow/deny rules in a higher permission mode where they can take effect.
+        // read-only is a ceiling, so allow rules cannot lift it, but deny rules still work.
         let rules = RuntimePermissionRuleConfig::new(
             vec!["bash(git:*)".to_string()],
             vec!["bash(rm -rf:*)".to_string()],
             Vec::new(),
             Vec::new(),
         );
-        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+        let policy = PermissionPolicy::new(PermissionMode::WorkspaceWrite)
             .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
             .with_permission_rules(&rules);
 
@@ -605,7 +774,7 @@ mod tests {
         );
         assert!(matches!(
             policy.authorize("bash", r#"{"command":"rm -rf /tmp/x"}"#, None),
-            PermissionOutcome::Deny { reason } if reason.contains("denied by rule")
+            PermissionOutcome::Deny { ref reason } if reason.contains("denied by rule")
         ));
     }
 
@@ -669,7 +838,7 @@ mod tests {
             vec!["bash(git:*)".to_string()],
             Vec::new(),
         );
-        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+        let policy = PermissionPolicy::new(PermissionMode::Default)
             .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
             .with_permission_rules(&rules);
         let context = PermissionContext::new(
@@ -690,6 +859,40 @@ mod tests {
 
         assert_eq!(outcome, PermissionOutcome::Allow);
         assert_eq!(prompter.seen.len(), 1);
+    }
+
+    #[test]
+    fn read_only_blocks_escalation_before_rule_or_hook_prompts() {
+        let rules = RuntimePermissionRuleConfig::new(
+            vec!["write_file(*)".to_string()],
+            Vec::new(),
+            vec!["write_file(*)".to_string()],
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
+            .with_permission_rules(&rules);
+        let mut prompter = RecordingPrompter {
+            seen: Vec::new(),
+            allow: true,
+        };
+        for decision in [
+            None,
+            Some(PermissionOverride::Allow),
+            Some(PermissionOverride::Ask),
+        ] {
+            let outcome = policy.authorize_with_context(
+                "write_file",
+                r#"{"path":"test.txt"}"#,
+                &PermissionContext::new(decision, None),
+                Some(&mut prompter),
+            );
+            assert!(matches!(
+                outcome,
+                PermissionOutcome::Deny { reason } if reason.contains("read-only")
+            ));
+        }
+        assert!(prompter.seen.is_empty());
     }
 
     #[test]
@@ -729,6 +932,163 @@ mod tests {
         assert_eq!(
             prompter.seen[0].reason.as_deref(),
             Some("hook requested confirmation")
+        );
+    }
+
+    #[test]
+    fn read_only_ceiling_deny_allow_rule_for_workspace_write_tool() {
+        let rules = RuntimePermissionRuleConfig::new(
+            vec!["write_file(*)".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
+            .with_permission_rules(&rules);
+
+        let outcome = policy.authorize("write_file", r#"{"path":"test.txt","content":"x"}"#, None);
+
+        assert!(
+            matches!(
+                outcome,
+                PermissionOutcome::Deny { ref reason } if reason.contains("read-only")
+            ),
+            "allow rule should not lift read-only mode: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn read_only_ceiling_deny_allow_rule_for_edit_file() {
+        let rules = RuntimePermissionRuleConfig::new(
+            vec!["edit_file(*)".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("edit_file", PermissionMode::WorkspaceWrite)
+            .with_permission_rules(&rules);
+
+        let outcome = policy.authorize(
+            "edit_file",
+            r#"{"path":"test.txt","old_string":"a","new_string":"b"}"#,
+            None,
+        );
+
+        assert!(
+            matches!(
+                outcome,
+                PermissionOutcome::Deny { ref reason } if reason.contains("read-only")
+            ),
+            "allow rule should not lift read-only mode: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn read_only_ceiling_deny_allow_rule_for_danger_full_access_tool() {
+        let rules = RuntimePermissionRuleConfig::new(
+            vec!["bash(git:*)".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+            .with_permission_rules(&rules);
+
+        let outcome = policy.authorize("bash", r#"{"command":"git status"}"#, None);
+
+        assert!(
+            matches!(
+                outcome,
+                PermissionOutcome::Deny { ref reason } if reason.contains("read-only")
+            ),
+            "allow rule should not lift read-only mode: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn default_mode_allows_only_reads_and_matching_grants() {
+        let rules = RuntimePermissionRuleConfig::new(
+            vec!["write_file(*)".to_string(), "bash(git:*)".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::Default)
+            .with_tool_requirement("read_file", PermissionMode::ReadOnly)
+            .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
+            .with_tool_requirement("edit_file", PermissionMode::WorkspaceWrite)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+            .with_permission_rules(&rules);
+
+        for tool in ["read_file", "write_file"] {
+            assert_eq!(
+                policy.authorize(tool, r#"{"path":"test.txt"}"#, None),
+                PermissionOutcome::Allow
+            );
+        }
+        assert_eq!(
+            policy.authorize("bash", r#"{"command":"git status"}"#, None),
+            PermissionOutcome::Allow
+        );
+        assert!(matches!(
+            policy.authorize("edit_file", r#"{"path":"test.txt"}"#, None),
+            PermissionOutcome::Deny { .. }
+        ));
+        assert!(matches!(
+            policy.authorize("bash", r#"{"command":"pwd"}"#, None),
+            PermissionOutcome::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn hook_allow_should_not_lift_read_only_ceiling() {
+        let rules = RuntimePermissionRuleConfig::new(vec![], vec![], vec![], vec![]);
+        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
+            .with_permission_rules(&rules);
+        let context = PermissionContext::new(
+            Some(PermissionOverride::Allow),
+            Some("hook approved".to_string()),
+        );
+
+        let outcome = policy.authorize_with_context(
+            "write_file",
+            r#"{"path":"test.txt","content":"x"}"#,
+            &context,
+            None,
+        );
+
+        assert!(
+            matches!(
+                outcome,
+                PermissionOutcome::Deny { ref reason } if reason.contains("read-only")
+            ),
+            "hook allow should not lift read-only ceiling: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn allow_rule_still_works_in_workspace_write_mode() {
+        // Confirm that allow rules still work correctly in higher permission modes
+        let rules = RuntimePermissionRuleConfig::new(
+            vec!["bash(git:*)".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::WorkspaceWrite)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+            .with_permission_rules(&rules);
+
+        let outcome = policy.authorize("bash", r#"{"command":"git status"}"#, None);
+
+        assert_eq!(
+            outcome,
+            PermissionOutcome::Allow,
+            "allow rule should still work in workspace-write mode"
         );
     }
 }
