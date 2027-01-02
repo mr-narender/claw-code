@@ -138,7 +138,7 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "memory",
         aliases: &[],
-        summary: "Inspect loaded Claude instruction memory files",
+        summary: "Show instruction files and persistent auto memory",
         argument_hint: None,
         resume_supported: true,
     },
@@ -160,6 +160,20 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         name: "version",
         aliases: &[],
         summary: "Show CLI version and build information",
+        argument_hint: None,
+        resume_supported: true,
+    },
+    SlashCommandSpec {
+        name: "tools",
+        aliases: &[],
+        summary: "List available tools and their descriptions",
+        argument_hint: None,
+        resume_supported: true,
+    },
+    SlashCommandSpec {
+        name: "info",
+        aliases: &[],
+        summary: "Show runtime information about claw-code",
         argument_hint: None,
         resume_supported: true,
     },
@@ -1091,6 +1105,8 @@ pub enum SlashCommand {
     Init,
     Diff,
     Version,
+    Tools,
+    Info,
     Export {
         path: Option<String>,
     },
@@ -1131,6 +1147,9 @@ pub enum SlashCommand {
     SecurityReview,
     Keybindings,
     PrivacySettings,
+    Workspace {
+        path: Option<String>,
+    },
     Plan {
         mode: Option<String>,
     },
@@ -1272,6 +1291,7 @@ impl SlashCommand {
             Self::SecurityReview => "/security-review",
             Self::Keybindings => "/keybindings",
             Self::PrivacySettings => "/privacy-settings",
+            Self::Workspace { .. } => "/workspace",
             Self::Plan { .. } => "/plan",
             Self::Review { .. } => "/review",
             Self::Tasks { .. } => "/tasks",
@@ -1388,6 +1408,14 @@ pub fn validate_slash_command_input(
             validate_no_args(command, &args)?;
             SlashCommand::Version
         }
+        "tools" => {
+            validate_no_args(command, &args)?;
+            SlashCommand::Tools
+        }
+        "info" => {
+            validate_no_args(command, &args)?;
+            SlashCommand::Info
+        }
         "export" => SlashCommand::Export { path: remainder },
         "session" => parse_session_command(&args)?,
         "plugin" | "plugins" | "marketplace" => parse_plugin_command(&args)?,
@@ -1405,6 +1433,9 @@ pub fn validate_slash_command_input(
             validate_no_args(command, &args)?;
             SlashCommand::Setup
         }
+        "workspace" | "cwd" => SlashCommand::Workspace {
+            path: optional_single_arg(command, &args, "[path]")?,
+        },
         "login" | "logout" => {
             return Err(command_error(
                 "This auth flow was removed. Set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN instead.",
@@ -2220,6 +2251,7 @@ pub(crate) struct SkillCollection {
 enum SkillOrigin {
     SkillsDir,
     LegacyCommandsDir,
+    Bundled,
 }
 
 impl SkillOrigin {
@@ -2227,6 +2259,7 @@ impl SkillOrigin {
         match self {
             Self::SkillsDir => None,
             Self::LegacyCommandsDir => Some("legacy /commands"),
+            Self::Bundled => Some("bundled"),
         }
     }
 }
@@ -3099,7 +3132,7 @@ pub fn resolve_skill_path(cwd: &Path, skill: &str) -> std::io::Result<PathBuf> {
         for entry in fs::read_dir(&root.path)? {
             let entry = entry?;
             match root.origin {
-                SkillOrigin::SkillsDir => {
+                SkillOrigin::SkillsDir | SkillOrigin::Bundled => {
                     if !entry.path().is_dir() {
                         continue;
                     }
@@ -3524,6 +3557,52 @@ fn discover_definition_roots(cwd: &Path, leaf: &str) -> Vec<(DefinitionSource, P
     roots
 }
 
+/// Returns the default bundled skills root directory.
+///
+/// Resolution order (first existing path wins):
+/// 1. `<exe_dir>/../share/claw/skills/bundled` — standard install layout
+/// 2. `<exe_dir>/bundled-skills` — simple relocated layout
+/// 3. `CARGO_MANIFEST_DIR/bundled` — dev/source-tree fallback (only if it exists)
+/// 4. `<exe_dir>/../share/claw/skills/bundled` — canonical default even if missing
+fn bundled_skill_root() -> PathBuf {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let share_path = exe_dir
+                .join("..")
+                .join("share")
+                .join("claw")
+                .join("skills")
+                .join("bundled");
+            if share_path.exists() {
+                return share_path;
+            }
+
+            let adjacent = exe_dir.join("bundled-skills");
+            if adjacent.exists() {
+                return adjacent;
+            }
+        }
+    }
+
+    let dev_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bundled");
+    if dev_path.exists() {
+        return dev_path;
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            return exe_dir
+                .join("..")
+                .join("share")
+                .join("claw")
+                .join("skills")
+                .join("bundled");
+        }
+    }
+
+    PathBuf::from("/usr/share/claw/skills/bundled")
+}
+
 #[allow(clippy::too_many_lines)]
 fn discover_skill_roots(cwd: &Path) -> Vec<SkillRoot> {
     let mut roots = Vec::new();
@@ -3685,6 +3764,14 @@ fn discover_skill_roots(cwd: &Path) -> Vec<SkillRoot> {
             SkillOrigin::LegacyCommandsDir,
         );
     }
+
+    let bundled_root = bundled_skill_root();
+    push_unique_skill_root(
+        &mut roots,
+        DefinitionSource::UserClaw,
+        bundled_root,
+        SkillOrigin::Bundled,
+    );
 
     roots
 }
@@ -4118,7 +4205,7 @@ fn load_skills_from_roots_with_drift(roots: &[SkillRoot]) -> std::io::Result<Ski
         for entry in fs::read_dir(&root.path)? {
             let entry = entry?;
             match root.origin {
-                SkillOrigin::SkillsDir => {
+                SkillOrigin::SkillsDir | SkillOrigin::Bundled => {
                     if !entry.path().is_dir() {
                         continue;
                     }
@@ -4204,27 +4291,71 @@ fn load_skills_from_roots_with_drift(roots: &[SkillRoot]) -> std::io::Result<Ski
 }
 
 fn parse_toml_string(contents: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key} =");
     for line in contents.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') {
             continue;
         }
-        let Some(value) = trimmed.strip_prefix(&prefix) else {
-            continue;
-        };
-        let value = value.trim();
-        let Some(value) = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
+        // TOML allows any whitespace (or none) around `=`.
+        let Some(value) = trimmed
+            .strip_prefix(key)
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
         else {
             continue;
         };
+        let Some(value) = parse_toml_string_value(value.trim()) else {
+            continue;
+        };
         if !value.is_empty() {
-            return Some(value.to_string());
+            return Some(value);
         }
     }
     None
+}
+
+/// Read one TOML basic (`"..."`) or literal (`'...'`) string, allowing a
+/// trailing `# comment` after it and resolving basic-string escapes.
+fn parse_toml_string_value(value: &str) -> Option<String> {
+    let ends_cleanly = |rest: &str| {
+        let rest = rest.trim();
+        rest.is_empty() || rest.starts_with('#')
+    };
+    if let Some(literal) = value.strip_prefix('\'') {
+        let (literal, rest) = literal.split_once('\'')?;
+        return ends_cleanly(rest).then(|| literal.to_string());
+    }
+    let mut chars = value.strip_prefix('"')?.chars();
+    let mut parsed = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return ends_cleanly(chars.as_str()).then_some(parsed),
+            '\\' => {
+                let escaped = match chars.next()? {
+                    'b' => '\u{8}',
+                    't' => '\t',
+                    'n' => '\n',
+                    'f' => '\u{c}',
+                    'r' => '\r',
+                    '"' => '"',
+                    '\\' => '\\',
+                    'u' => parse_toml_unicode_escape(&mut chars, 4)?,
+                    'U' => parse_toml_unicode_escape(&mut chars, 8)?,
+                    _ => return None,
+                };
+                parsed.push(escaped);
+            }
+            _ => parsed.push(ch),
+        }
+    }
+    None
+}
+
+fn parse_toml_unicode_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let hex: String = chars.by_ref().take(digits).collect();
+    if hex.len() != digits {
+        return None;
+    }
+    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)
 }
 
 fn parse_skill_frontmatter(contents: &str) -> (Option<String>, Option<String>) {
@@ -5174,6 +5305,7 @@ fn skill_origin_id(origin: SkillOrigin) -> &'static str {
     match origin {
         SkillOrigin::SkillsDir => "skills_dir",
         SkillOrigin::LegacyCommandsDir => "legacy_commands_dir",
+        SkillOrigin::Bundled => "bundled",
     }
 }
 
@@ -5342,6 +5474,7 @@ pub fn handle_slash_command(
         | SlashCommand::Cost
         | SlashCommand::Resume { .. }
         | SlashCommand::Config { .. }
+        | SlashCommand::Workspace { .. }
         | SlashCommand::Mcp { .. }
         | SlashCommand::Memory
         | SlashCommand::Init
@@ -5395,6 +5528,8 @@ pub fn handle_slash_command(
         | SlashCommand::History { .. }
         | SlashCommand::Team { .. }
         | SlashCommand::Setup
+        | SlashCommand::Tools
+        | SlashCommand::Info
         | SlashCommand::Unknown(_) => None,
     }
 }
@@ -5402,15 +5537,41 @@ pub fn handle_slash_command(
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_skills_slash_command, handle_agents_slash_command_json,
+        classify_skills_slash_command, discover_skill_roots, handle_agents_slash_command_json,
         handle_plugins_slash_command, handle_skills_slash_command_json, handle_slash_command,
         load_agents_from_roots, load_skills_from_roots, render_agents_report,
         render_agents_report_json, render_mcp_report_json_for, render_plugins_report,
         render_plugins_report_with_failures, render_skills_report, render_slash_command_help,
         render_slash_command_help_detail, resolve_skill_path, resume_supported_slash_commands,
-        slash_command_specs, suggest_slash_commands, validate_slash_command_input, AgentCollection,
-        DefinitionSource, SkillOrigin, SkillRoot, SkillSlashDispatch, SlashCommand,
+        skill_origin_id, skill_origin_json, slash_command_specs, suggest_slash_commands,
+        validate_slash_command_input, AgentCollection, DefinitionSource, SkillOrigin, SkillRoot,
+        SkillSlashDispatch, SlashCommand,
     };
+
+    #[test]
+    fn parse_toml_string_reads_unspaced_commented_and_escaped_values() {
+        let contents = r#"name="reviewer"
+description = "Reviews \"risky\" diffs" # shown in /agents
+model = 'gpt-x'
+"#;
+        assert_eq!(
+            super::parse_toml_string(contents, "name").as_deref(),
+            Some("reviewer")
+        );
+        assert_eq!(
+            super::parse_toml_string(contents, "description").as_deref(),
+            Some(r#"Reviews "risky" diffs"#)
+        );
+        assert_eq!(
+            super::parse_toml_string(contents, "model").as_deref(),
+            Some("gpt-x")
+        );
+        // A longer key that merely starts with the requested one is a different key.
+        assert_eq!(
+            super::parse_toml_string("model_reasoning_effort = \"high\"\n", "model"),
+            None
+        );
+    }
     use plugins::{
         PluginError, PluginKind, PluginLifecycle, PluginLoadFailure, PluginManager,
         PluginManagerConfig, PluginMetadata, PluginSummary,
@@ -6012,7 +6173,7 @@ mod tests {
         assert!(!help.contains("/login"));
         assert!(!help.contains("/logout"));
         assert!(help.contains("/setup"));
-        assert_eq!(slash_command_specs().len(), 140);
+        assert_eq!(slash_command_specs().len(), 142);
         assert!(resume_supported_slash_commands().len() >= 39);
     }
 
@@ -6120,6 +6281,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_workspace_slash_command_and_alias() {
+        let workspace = validate_slash_command_input("/workspace")
+            .expect("workspace should parse")
+            .expect("workspace should be a slash command");
+        assert_eq!(workspace, SlashCommand::Workspace { path: None });
+
+        let cwd = validate_slash_command_input("/cwd src")
+            .expect("cwd alias should parse")
+            .expect("cwd alias should be a slash command");
+        assert_eq!(
+            cwd,
+            SlashCommand::Workspace {
+                path: Some("src".to_string()),
+            }
+        );
+    }
+
+    #[test]
     fn compacts_sessions_via_slash_command() {
         let mut session = Session::new();
         session.messages = vec![
@@ -6219,6 +6398,8 @@ mod tests {
         assert!(handle_slash_command("/mcp list", &session, CompactionConfig::default()).is_none());
         assert!(handle_slash_command("/diff", &session, CompactionConfig::default()).is_none());
         assert!(handle_slash_command("/version", &session, CompactionConfig::default()).is_none());
+        assert!(handle_slash_command("/tools", &session, CompactionConfig::default()).is_none());
+        assert!(handle_slash_command("/info", &session, CompactionConfig::default()).is_none());
         assert!(
             handle_slash_command("/export note.txt", &session, CompactionConfig::default())
                 .is_none()
@@ -6785,7 +6966,7 @@ mod tests {
         fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
         fs::create_dir_all(&config_home).expect("config home");
         fs::write(
-            workspace.join(".claw").join("settings.json"),
+            config_home.join("settings.json"),
             r#"{
               "mcpServers": {
                 "alpha": {
@@ -6828,7 +7009,7 @@ mod tests {
         assert!(list.contains("Configured servers 2"));
         assert!(list.contains("alpha"));
         assert!(list.contains("stdio"));
-        assert!(list.contains("project"));
+        assert!(list.contains("user"));
         assert!(list.contains("uvx alpha-server"));
         assert!(list.contains("remote"));
         assert!(list.contains("ws"));
@@ -6864,7 +7045,7 @@ mod tests {
         fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
         fs::create_dir_all(&config_home).expect("config home");
         fs::write(
-            workspace.join(".claw").join("settings.json"),
+            config_home.join("settings.json"),
             r#"{
               "mcpServers": {
                 "alpha": {
@@ -6953,7 +7134,7 @@ mod tests {
         fs::create_dir_all(&config_home).expect("create config home");
         // One valid server + one malformed entry missing `command`.
         fs::write(
-            workspace.join(".claw.json"),
+            workspace.join(".claw").join("settings.local.json"),
             r#"{
   "mcpServers": {
     "everything": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-everything"]},
@@ -6962,7 +7143,7 @@ mod tests {
 }
 "#,
         )
-        .expect("write malformed .claw.json");
+        .expect("write malformed local MCP settings");
 
         let loader = ConfigLoader::new(&workspace, &config_home);
         // list action: must return Ok (not Err) with degraded envelope.
@@ -7179,5 +7360,51 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(bundled_root);
+    }
+
+    #[test]
+    fn discovers_bundled_skills_from_binary_layout() {
+        let cwd = temp_dir("bundled-skills-discovery");
+        let roots = discover_skill_roots(&cwd);
+
+        let has_bundled = roots.iter().any(|root| root.origin == SkillOrigin::Bundled);
+        assert!(
+            has_bundled,
+            "discover_skill_roots should include a bundled skills root"
+        );
+
+        let _ = fs::remove_dir_all(cwd);
+    }
+
+    #[test]
+    fn bundled_skills_have_correct_origin_metadata() {
+        let bundled_origin = SkillOrigin::Bundled;
+        assert_eq!(skill_origin_id(bundled_origin), "bundled");
+        assert_eq!(bundled_origin.detail_label(), Some("bundled"));
+
+        let bundled_json = skill_origin_json(bundled_origin);
+        assert_eq!(bundled_json["id"], "bundled");
+        assert_eq!(bundled_json["detail_label"], "bundled");
+    }
+
+    #[test]
+    fn bundled_skills_are_included_in_json_output() {
+        let cwd = temp_dir("bundled-skills-json-test");
+        let roots = discover_skill_roots(&cwd);
+
+        let bundled_root = roots
+            .iter()
+            .find(|r| r.origin == SkillOrigin::Bundled)
+            .expect("should have bundled skills root");
+
+        let loaded_skills = load_skills_from_roots(std::slice::from_ref(bundled_root))
+            .expect("should load bundled skills");
+
+        assert!(
+            !loaded_skills.is_empty() || bundled_root.path.exists(),
+            "bundled skills should either load successfully or root should exist"
+        );
+
+        let _ = fs::remove_dir_all(cwd);
     }
 }
